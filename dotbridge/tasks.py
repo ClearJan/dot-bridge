@@ -58,12 +58,22 @@ def load(file: Path):
 
 
 def account():
-    # Request only the login. Never forward arbitrary diagnostics or response text.
-    try:
-        login = run(['gh', 'api', '--hostname', 'github.com', 'user', '--jq', '.login'], timeout=6)
-    except (BridgeError, OSError) as exc:
-        raise BridgeError('无法验证 GitHub 身份。请检查网络及 gh auth status，未登录时运行 '
-                          'gh auth login --hostname github.com --web，再运行 doctor。') from exc
+    # Retry only the read-only login lookup, never a repository or issue write.
+    for attempt in range(2):
+        try:
+            login = run(['gh', 'api', '--hostname', 'github.com', 'user', '--jq', '.login'], timeout=10)
+            break
+        except (BridgeError, OSError) as exc:
+            transient = any(part in str(exc).lower() for part in (
+                '操作超时', 'timeout', 'timed out', 'connection reset', 'temporary failure',
+                'error connecting to api.github.com', 'http 502', 'http 503', 'http 504'))
+            if transient and not attempt:
+                continue
+            if transient:
+                raise BridgeError('两次只读查询均无法连接 GitHub。请检查网络及客户端联网权限，'
+                                  '不必先重新登录。') from exc
+            raise BridgeError('无法验证 GitHub 身份。请检查网络及 gh auth status，未登录时运行 '
+                              'gh auth login --hostname github.com --web，再运行 doctor。') from exc
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,99}', login) or repos._TOKEN.search(login.encode()):
         raise BridgeError('未获取有效的 GitHub 用户名，请检查 gh auth status 和网络。')
     return login

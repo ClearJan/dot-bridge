@@ -64,7 +64,24 @@ class Setup(TestCase):
         self.assertIn('gh auth login', state['github_error'])
         self.assertNotIn('ghp_', state['github_error'])
         self.assertEqual(state['dot_status'], 'unverified')
+        self.run.assert_called_once()
         self.invoke('configure', '--dot-url', self.url, ok=False)
+        self.assertFalse(tasks.DATA.exists())
+
+    def test_transient_login_lookup_retries_the_same_read_once(self):
+        self.run.side_effect = [BridgeError('操作超时。'), 'Example']
+        self.assertEqual(self.doctor()['login'], 'Example')
+        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.run.call_args_list[0], self.run.call_args_list[1])
+        self.assertEqual(self.run.call_args.args[0][-3:], ['user', '--jq', '.login'])
+        self.assertFalse(tasks.DATA.exists())
+
+    def test_repeated_network_failure_does_not_suggest_reauthentication(self):
+        self.run.side_effect = BridgeError('HTTP 503 ' + self.url)
+        message = self.doctor()['setup']['github_error']
+        self.assertIn('联网', message)
+        self.assertNotIn('gh auth login', message)
+        self.assertEqual(self.run.call_count, 2)
         self.assertFalse(tasks.DATA.exists())
 
     def test_remote_first_run_and_rebind_maintain_channel(self):
