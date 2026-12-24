@@ -58,6 +58,19 @@ class SkillInstall(TestCase):
         self.assertEqual(install.install(self.home), [self.codex, self.antigravity])
         self.assertEqual((self.codex / 'SKILL.md').stat().st_ino, inode)
 
+    def test_quick_prefix_is_literal_and_does_not_write_grants(self):
+        directory = Path('/home/demo') / install.TARGETS['antigravity']
+        self.assertEqual(install.quick_prefix(directory),
+                         '/home/demo/.gemini/config/skills/dot/bin/dot-bridge quick')
+        for name in ('relative', '/home/a b', '/home/a*', '/home/a$(x)',
+                     '/home/a\n', '/home/../guest', '/home/a|b', '/home/a;'):
+            self.assertIsNone(install.quick_prefix(Path(name) / install.TARGETS['antigravity']))
+        config = self.home / '.gemini/config/config.json'
+        config.parent.mkdir(parents=True)
+        config.write_text('{"userSettings":{"keep":true}}')
+        install.install(self.home, 'antigravity')
+        self.assertEqual(config.read_text(), '{"userSettings":{"keep":true}}')
+
     def test_source_checkout_in_one_slot_can_install_the_other(self):
         for path in RUNTIME | {'install.py'}:
             dest = self.codex / path

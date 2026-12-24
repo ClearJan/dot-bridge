@@ -72,6 +72,8 @@ def execute(args):
         return repos.list_repos()
     if cmd == 'preview':
         return repos.preview(args.folder)
+    if cmd == 'quick':
+        return tasks.send(repo=args.repo, prompt=args.prompt, direct=True, owner_only=True)
     if cmd == 'resume':
         return tasks.resume(args.id)
     if cmd in ('dispatch', 'send'):
@@ -110,6 +112,10 @@ def parser():
     sub.add_parser('repos', help='列出可写私库')
     prev = sub.add_parser('preview', help='预览项目文件，不上传')
     prev.add_argument('folder')
+    quick = sub.add_parser('quick', help='仅向本人已有私库派单，不接受新建、同步或配置选项',
+                           allow_abbrev=False)
+    quick.add_argument('repo', metavar='OWNER/NAME')
+    quick.add_argument('prompt', metavar='TASK')
     for cmd, help_text in [('dispatch', '一次建单并返回浏览器通知参数，重复请求仅返回原单'),
                            ('send', '仅建单，不返回 Dot 地址')]:
         send = sub.add_parser(cmd, help=help_text)

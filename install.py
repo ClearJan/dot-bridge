@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import stat
 import subprocess
@@ -116,6 +117,15 @@ def status(home):
     return {name: _state(Path(home), path, hashes)[0] for name, path in TARGETS.items()}
 
 
+def quick_prefix(installation):
+    """Suggest a literal UI prefix only. Host permissions are never written here."""
+    command = installation / 'bin/dot-bridge'
+    if (not command.is_absolute() or '..' in command.parts
+            or not re.fullmatch(r'[\w./-]+', str(command))):
+        return None
+    return f'{command} quick'
+
+
 def _replace(directory, name, body, mode):
     tmp = '.dot-' + secrets.token_hex(12)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
@@ -184,6 +194,12 @@ if __name__ == '__main__':
     for destination in destinations:
         print(f'已安装 {destination}', file=sys.stderr)
     if args.setup:
+        if args.target in ('both', 'antigravity'):
+            prefix = quick_prefix(Path.home() / TARGETS['antigravity'])
+            if prefix:
+                print('反重力可选终端命令前缀（仅供本人确认，未修改权限）', prefix, file=sys.stderr)
+            else:
+                print('安装路径需要转义，请保留逐次确认。', file=sys.stderr)
         # Both clients share one account and profile. Check it only once.
         result = subprocess.run([destinations[0] / 'bin/dot-bridge', 'doctor'],
                                 cwd=Path.home(), stdin=subprocess.DEVNULL)

@@ -134,3 +134,60 @@ esac
         for title, body in [(DOT_URL, PROMPT), ('test', PROMPT + '\n' + DOT_URL)]:
             self.assertIn('个人 Dot', self.invoke(*args, '--title', title, stdin=body, success=False))
         self.assertFalse(self.posts.exists())
+
+    def test_quick_posts_literal_prompt_once_across_both_commands(self):
+        self.invoke('configure', stdin=DOT_URL)
+        prompt = PROMPT + "\n$(touch expanded) ; echo 'hello' | cat > redirected"
+        first = self.invoke('quick', REPO, prompt)
+        self.assertEqual(first['action'], 'notify_once')
+        self.assertIs(first['replay'], False)
+        self.assertEqual(first['repo'], REPO)
+        self.assertEqual(first['dot_url'], DOT_URL)
+        self.assertEqual(first['issue_url'], 'https://github.com/demo/private/issues/42')
+        self.assertIn(first['id'], first['handoff'])
+        self.assertIn(first['issue_url'], first['handoff'])
+
+        retry = self.invoke('dispatch', '--repo', REPO, '--prompt', prompt)
+        self.assertEqual(retry, self.invoke('quick', REPO, prompt))
+        self.assertEqual(retry, dict(id=first['id'], repo=REPO, issue_url=first['issue_url'],
+                                     action='check_existing', replay=True))
+        issue, = [json.loads(line) for line in self.posts.read_text().splitlines()]
+        self.assertIn('\n'.join('    ' + line for line in prompt.splitlines()), issue['body'])
+        for name in ('expanded', 'redirected'):
+            self.assertFalse((self.home / name).exists())
+
+    def test_quick_treats_file_reference_as_literal_text(self):
+        self.invoke('configure', stdin=DOT_URL)
+        (self.home / 'instructions.txt').write_text('private file contents')
+        self.invoke('quick', REPO, '@instructions.txt', stdin='unrelated stdin')
+        issue = json.loads(self.posts.read_text())
+        self.assertIn('    @instructions.txt', issue['body'])
+        self.assertNotIn('private file contents', self.posts.read_text())
+        self.assertNotIn('unrelated stdin', self.posts.read_text())
+
+    def test_quick_requires_binding_matching_login_and_own_writable_private_repo(self):
+        self.assertIn('configure', self.invoke('quick', REPO, PROMPT, success=False))
+        self.invoke('configure', stdin=DOT_URL)
+        self.env['LOGIN'] = 'another'
+        self.assertIn('账号', self.invoke('quick', REPO, PROMPT, success=False))
+        self.env['LOGIN'] = 'demo'
+        self.invoke('quick', 'another/private', PROMPT, success=False)
+        self.assertIn('私有仓库', self.invoke('quick', 'demo/public', PROMPT, success=False))
+        gh = self.home / 'gh'
+        gh.write_text(gh.read_text().replace('"push":true', '"push":false'))
+        self.invoke('quick', REPO, PROMPT, success=False)
+        self.assertFalse(self.posts.exists())
+        self.assertFalse(list((self.state / 'tasks').glob('*.json')))
+
+    def test_quick_requires_exactly_two_positional_arguments(self):
+        self.invoke('configure', stdin=DOT_URL)
+        for args in [(), (REPO,), (REPO, PROMPT, 'extra'), (REPO, PROMPT, '--new'),
+                     (REPO, PROMPT, '--folder', '.'), (REPO, PROMPT, '--request-id', 'abcdef012345')]:
+            with self.subTest(args=args):
+                proc = subprocess.run([COMMAND, 'quick', *args], env=self.env, cwd=self.home,
+                                      text=True, input=PROMPT, capture_output=True, timeout=15)
+                self.assertIn(proc.returncode, (1, 2), proc.stderr)
+                self.assertEqual(proc.stdout, '')
+                self.assertNotIn(DOT_URL, proc.stderr)
+                self.assertFalse((self.home / 'unexpected').exists())
+                self.assertFalse(self.posts.exists())
