@@ -9,7 +9,7 @@
 **直接把下面一整句发给反重力**。不需要填用户名、仓库名或路径。
 
 ```text
-请按 https://github.com/ClearJan/dot-bridge/blob/main/INSTALL.md 安装 /dot，复用登录和固定私库。我名下没有私库时，允许只建一个私库 dot-bridge-tasks，以后一直复用。一次下载源码在本地检查，帮我准备仅向固定私库派单的 dot-fixed 一次授权，不派单。
+请从 https://github.com/ClearJan/dot-bridge.git 浅克隆一次 main，在本地检查源码并按 INSTALL.md 安装 /dot。复用登录和已固定私库，确认我名下没有私库时允许只建一个私库 dot-bridge-tasks 并一直复用。用当前模型的内置浏览器，帮我发起 dot-fixed 一次授权，不派单。
 ```
 
 已经固定过私库就继续用。首次安装会先找你名下的私库 `dot-bridge-tasks`。如果你有其他私库但还没指定使用哪个，助手会问一次。权限或创建结果不明时停止，避免重复建库。
@@ -17,7 +17,7 @@
 **已知道要用哪个私库**，把 `OWNER/NAME` 改成实际名称，发送下面这句。
 
 ```text
-请按 https://github.com/ClearJan/dot-bridge/blob/main/INSTALL.md 安装 /dot。只用已有私库 OWNER/NAME，复用登录，帮我设置一次授权。一次下载源码后在本地检查，不新建仓库，不派单。
+请从 https://github.com/ClearJan/dot-bridge.git 浅克隆一次 main，在本地检查源码并按 INSTALL.md 安装 /dot。只用已有私库 OWNER/NAME，复用登录。用当前模型的内置浏览器，帮我发起 dot-fixed 一次授权，不建库、不派单。
 ```
 
 只发链接时，助手可能先问是安装还是介绍项目。给助手的完整步骤见 [INSTALL.md](INSTALL.md)。链接本身不代表同意运行命令或创建仓库。用 Codex 时将「安装 /dot」换成「为 Codex 安装 $dot」，省去反重力授权部分。需要两端都安装时写明「为 Codex 和 Antigravity 安装」，两端共用绑定。

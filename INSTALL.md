@@ -2,15 +2,15 @@
 
 把下面整句发给反重力。已选定私库的用户可用 [README 中的指定私库版本](README.md#第一次使用)。
 
-> 请按 https://github.com/ClearJan/dot-bridge/blob/main/INSTALL.md 安装 /dot，复用登录和固定私库。我名下没有私库时，允许只建一个私库 dot-bridge-tasks，以后一直复用。一次下载源码在本地检查，帮我准备仅向固定私库派单的 dot-fixed 一次授权，不派单。
+> 请从 https://github.com/ClearJan/dot-bridge.git 浅克隆一次 main，在本地检查源码并按 INSTALL.md 安装 /dot。复用登录和已固定私库，确认我名下没有私库时允许只建一个私库 dot-bridge-tasks 并一直复用。用当前模型的内置浏览器，帮我发起 dot-fixed 一次授权，不派单。
 
 ## 给执行安装的助手
 
-已有安装意图时直接开始。只收到链接且意图不明时先确认。复用已有授权和登录，集中询问缺少的信息。只在用户实际运行客户端的电脑上操作。反重力使用自己的终端与浏览器，不调用 Codex。遵守客户端审核规则，不能替用户批准自身权限、修改权限文件或降低审核级别。仅安装时不发工单、不发消息、不上传文件、不开定时任务。
+已有安装意图时直接开始。只收到链接且意图不明时先确认。复用已有授权和登录，集中询问缺少的信息。不要逐个读取远程文档或访问 raw 子域，所有安装文件都在 Git 仓库中。只在用户实际运行客户端的电脑上操作。反重力使用自己的终端与浏览器，不调用 Codex。遵守客户端审核规则，不能替用户批准自身权限、修改权限文件或降低审核级别。仅安装时不发工单、不发消息、不上传文件、不开定时任务。
 
 ### 1. 只下载一次，在本地检查
 
-需要 macOS 或 Linux、Python 3.9+、Git 和 [GitHub CLI](https://cli.github.com/)。缺少工具时按授权用受信任的包管理器补齐。用正常 HTTPS 取得临时副本，输出绝对路径和提交号。检查本地 `INSTALL.md`、`install.py`、技能和运行代码。不要逐个请求 GitHub 上的文件，也不要改动用户项目。
+需要 macOS 或 Linux、Python 3.9+、Git 和 [GitHub CLI](https://cli.github.com/)。缺少工具时按授权用受信任的包管理器补齐。已有本次请求的浅克隆时直接复用，不再下载。否则用正常 HTTPS 取得临时副本，输出绝对路径和提交号。检查本地 `INSTALL.md`、`install.py`、技能和运行代码。不要逐个请求 GitHub 上的文件，也不要改动用户项目。
 
 ```sh
 work="$(mktemp -d)" && git clone --depth 1 --branch main -- https://github.com/ClearJan/dot-bridge.git "$work/dot-bridge" && printf '%s\n' "$work/dot-bridge" && git -C "$work/dot-bridge" rev-parse HEAD
@@ -18,7 +18,7 @@ work="$(mktemp -d)" && git clone --depth 1 --branch main -- https://github.com/C
 
 ### 2. 准备登录并安装
 
-优先从当前客户端内置浏览器复用已登录的本人 Dot 对话。必要时打开 [Dot 列表](https://chatgpt.com/dots)。只有一个可确认的本人 Dot 时直接进入，多个候选时只问名称。没有浏览器工具时才请本人提供完整对话链接。不要猜 ID，列表、普通聊天和分享页均无效。已配置时无需重复输入。
+浏览器助手优先使用当前会话的可用模型，从客户端内置浏览器复用已登录的本人 Dot 对话。必要时打开 [Dot 列表](https://chatgpt.com/dots)。只有一个可确认的本人 Dot 时直接进入，多个候选时只问名称。没有浏览器工具时才请本人提供完整对话链接。不要猜 ID，列表、普通聊天和分享页均无效。已配置时无需重复输入。
 
 根据用户意图只运行下面一条。把路径换成实际临时副本的绝对路径。首次绑定时，把已核实的个人对话地址作为**单行标准输入**交给安装命令，使用安全的输入接口，不把私人链接作为命令参数、写入项目、工单或公开日志。安装器自动检查 GitHub 登录、校验私库并保存绑定。已绑定时忽略标准输入。Codex 使用 `--target codex`，明确要求两端才用 `--target both`。
 
