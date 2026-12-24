@@ -24,7 +24,7 @@ def git_path():
 def doctor():
     """One bounded identity check. Never create a profile or print private URLs."""
     git, gh = git_path(), shutil.which('gh')
-    login = repo = error = next_step = ''
+    login = repo = target = error = next_step = ''
     status = 'unverified'
     if git:
         try:
@@ -42,6 +42,7 @@ def doctor():
                 next_step = tasks.BIND_HINT
             elif tasks.is_bound(cfg.get('dot_url')):
                 status = 'configured'
+                target = cfg.get('repo', '')
             else:
                 status = 'invalid'
                 next_step = '已保存的 Dot 地址无效。请与本人核对原对话后再运行 configure 更新绑定。'
@@ -51,7 +52,7 @@ def doctor():
             error = '无法读取本机配置，请检查 DOT_BRIDGE_HOME 的访问权限后重试。'
     bound = status == 'configured'
     setup = dict(git=bool(git), gh=bool(gh), github_error=error, dot_configured=bound,
-                 dot_status=status, ready=bound, next_step=error or next_step)
+                 dot_status=status, fixed_repo=target, ready=bound, next_step=error or next_step)
     return dict(login=login, repo=repo, git=git, gh=gh, python=sys.version.split()[0],
                 dot_configured=bound, setup=setup)
 
@@ -60,12 +61,15 @@ def execute(args):
     cmd = args.command
     if cmd == 'doctor':
         return doctor()
-    if cmd == 'configure':
-        url = args.dot_url
-        if url is None:
+    if cmd in ('configure', 'use-repo'):
+        url = getattr(args, 'dot_url', None)
+        if cmd == 'configure' and url is None:
             url = sys.stdin.read(4098).removesuffix('\n').removesuffix('\r')
-        cfg = tasks.configure(url)
-        return {'login': cfg['login'], 'dot_configured': True}
+        cfg = tasks.configure(url, repo=args.repo)
+        result = {'login': cfg['login'], 'dot_configured': True}
+        if cfg.get('repo'):
+            result['repo'] = cfg['repo']
+        return result
     if cmd == 'destination':
         return tasks.profile()['dot_url']
     if cmd == 'repos':
@@ -78,9 +82,7 @@ def execute(args):
         return tasks.resume(args.id)
     if cmd in ('dispatch', 'send'):
         repo = args.repo
-        if repo is None and not args.new:
-            repo = tasks.local_repo(str(Path.cwd()))
-        if not repo:
+        if not repo and args.new:
             raise BridgeError('请用 --repo 指定目标私库。')
         if args.folder and not args.digest:
             raise BridgeError('上传前请执行 preview，核对清单并传入 --digest。')
@@ -108,13 +110,16 @@ def parser():
     sub.add_parser('doctor', help='只读检查工具、GitHub 身份与本机绑定')
     setup = sub.add_parser('configure', help='绑定本人 Dot 对话，未传 --dot-url 时读取标准输入')
     setup.add_argument('--dot-url', metavar='URL')
+    setup.add_argument('--repo', help='绑定时同时固定一个已有私库')
+    single = sub.add_parser('use-repo', help='固定或切换唯一派单私库，不建库也不发单')
+    single.add_argument('repo', metavar='OWNER/NAME')
     sub.add_parser('destination', help='验证 GitHub 身份后读取已绑定的 Dot 对话地址')
     sub.add_parser('repos', help='列出可写私库')
     prev = sub.add_parser('preview', help='预览项目文件，不上传')
     prev.add_argument('folder')
     quick = sub.add_parser('quick', help='仅向本人已有私库派单，不接受新建、同步或配置选项',
                            allow_abbrev=False)
-    quick.add_argument('repo', metavar='OWNER/NAME')
+    quick.add_argument('repo', metavar='OWNER/NAME|default')
     quick.add_argument('prompt', metavar='TASK')
     for cmd, help_text in [('dispatch', '一次建单并返回浏览器通知参数，重复请求仅返回原单'),
                            ('send', '仅建单，不返回 Dot 地址')]:

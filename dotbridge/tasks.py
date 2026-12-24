@@ -79,6 +79,10 @@ def read_profile(login: str):
         raise BridgeError('本机 profile.json 格式错误，请检查或恢复原配置后重试。')
     if cfg['login'].casefold() != login.casefold():
         raise BridgeError(ACCOUNT_CHANGED)
+    if 'repo' in cfg:
+        repo = validate_repo(cfg['repo'])
+        if repo.split('/')[0].casefold() != login.casefold():
+            raise BridgeError('固定仓库与当前账号不匹配，请核对本机绑定。')
     return cfg
 
 
@@ -112,14 +116,31 @@ def is_bound(url):
         return False
 
 
-def configure(url):
-    url = normalized_url(url)
+def check_target(repo, login):
+    repo = validate_repo(repo)
+    if repo.split('/')[0].casefold() != login.casefold():
+        raise BridgeError('只能固定本人名下的已有私库。')
+    info = private_repo(repo)
+    if (info.get('archived') or info.get('disabled') or info.get('has_issues') is not True
+            or (info.get('permissions') or {}).get('push') is not True):
+        raise BridgeError('请选用有写权限、未归档且已启用 Issues 的私库。')
+    return info['full_name']
+
+
+def configure(url, *, repo=None):
+    if url is not None:
+        url = normalized_url(url)
     login = account()
     with locked():
         cfg = read_profile(login)
+        if url is None and (cfg is None or not is_bound(cfg.get('dot_url'))):
+            raise BridgeError(BIND_HINT)
         if cfg is None:
             cfg = dict(login=login, channel='DB'+secrets.token_hex(8))
-        cfg['dot_url'] = url
+        if url is not None:
+            cfg['dot_url'] = url
+        if repo is not None:
+            cfg['repo'] = check_target(repo.strip(), login)
         save(PROFILE, cfg)
     return cfg
 
@@ -205,6 +226,8 @@ def resume(ticket):
     cfg = profile()
     task = get_task(ticket, login=cfg['login'])
     repo = validate_repo(task['repo'])
+    if 'repo' in cfg and cfg['repo'].casefold() != repo.casefold():
+        raise BridgeError('这张工单不在当前固定仓库中，不能恢复通知。')
     issue = task.get('issue')
     if (task.get('binding_hash') != fingerprint(cfg['channel'], cfg['dot_url'])
             or type(issue) is not int or issue < 1
@@ -233,6 +256,15 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
     if owner_only and (create or folder is not None or include_changes or digest is not None
                        or request_id is not None or title or not direct):
         raise BridgeError('quick 仅接受已有私库名称和任务正文。')
+    target = cfg.get('repo')
+    if target and (create or (repo not in (None, 'default') and repo.casefold() != target.casefold())):
+        raise BridgeError('已固定一个私库，禁止新建或改投其他仓库。切换请先明确指定 use-repo。')
+    if repo is None and not create:
+        repo = target or local_repo(str(Path.cwd()))
+    elif repo == 'default' and not create:
+        repo = target
+    if not repo:
+        raise BridgeError('未指定私库，请用 use-repo OWNER/NAME 固定一个已有私库，或明确提供仓库名。')
     if '/' not in repo and create:
         repo = cfg['login']+'/'+repo
     repo = validate_repo(repo.strip())

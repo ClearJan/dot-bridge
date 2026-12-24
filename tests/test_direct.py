@@ -24,16 +24,18 @@ class DirectDispatch(unittest.TestCase):
         self.env = dict(HOME=str(self.home), DOT_BRIDGE_HOME=str(self.state), LOGIN='demo',
                         PATH=os.pathsep.join([str(self.home), str(Path(sys.executable).parent),
                                               '/usr/bin', '/bin']))
+        self.mock_repo(REPO)
+        self.mock_repo('demo/public', private=False, visibility='public')
         gh = self.home / 'gh'
         gh.write_text("""#!/bin/sh
 case "$*" in
   "api --hostname github.com user --jq .login") echo "$LOGIN" ;;
-  "api --hostname github.com --method GET repos/demo/private")
-    echo '{"full_name":"demo/private","private":true,"has_issues":true,"permissions":{"push":true}}' ;;
-  "api --hostname github.com --method GET repos/demo/public")
-    echo '{"full_name":"demo/public","private":false,"visibility":"public","permissions":{"push":true}}' ;;
-  "api --hostname github.com --method GET repos/demo/private/git/ref/heads/main")
+  "api --hostname github.com --method GET user") echo '{"login":"demo"}' ;;
+  "api --hostname github.com --method GET repos/demo/private/git/ref/heads/main" | \
+  "api --hostname github.com --method GET repos/demo/elsewhere/git/ref/heads/main")
     echo '{"object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' ;;
+  "api --hostname github.com --method GET repos/"*)
+    cat "$HOME/$6.json" || { echo "$*" >> "$HOME/unexpected"; exit 1; } ;;
   "api --hostname github.com --method POST repos/demo/private/issues --input -")
     cat >> "$HOME/posts.jsonl"
     echo >> "$HOME/posts.jsonl"
@@ -42,6 +44,14 @@ case "$*" in
 esac
 """)
         gh.chmod(0o755)
+
+    def mock_repo(self, repo, **changes):
+        info = dict(full_name=repo, private=True, has_issues=True, archived=False,
+                    permissions={'push': True})
+        info.update(changes)
+        path = self.home / 'repos' / (repo + '.json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(info))
 
     def invoke(self, *args, stdin='', success=True):
         proc = subprocess.run([COMMAND, *args], env=self.env, cwd=self.home, text=True,
@@ -173,11 +183,83 @@ esac
         self.env['LOGIN'] = 'demo'
         self.invoke('quick', 'another/private', PROMPT, success=False)
         self.assertIn('私有仓库', self.invoke('quick', 'demo/public', PROMPT, success=False))
-        gh = self.home / 'gh'
-        gh.write_text(gh.read_text().replace('"push":true', '"push":false'))
+        self.mock_repo(REPO, permissions={'push': False})
         self.invoke('quick', REPO, PROMPT, success=False)
         self.assertFalse(self.posts.exists())
         self.assertFalse(list((self.state / 'tasks').glob('*.json')))
+
+    def test_use_repo_makes_default_and_explicit_quick_share_one_issue(self):
+        self.invoke('configure', stdin=DOT_URL)
+        bound = self.invoke('use-repo', REPO)
+        self.assertEqual(bound['repo'], REPO)
+        self.assertNotIn(DOT_URL, json.dumps(bound))
+        first = self.invoke('quick', 'default', PROMPT)
+        self.assertEqual(first['repo'], REPO)
+        self.assertEqual(first['dot_url'], DOT_URL)
+        self.assertEqual(first['action'], 'notify_once')
+        retry = self.invoke('quick', REPO, PROMPT)
+        self.assertEqual(retry, dict(id=first['id'], repo=REPO, issue_url=first['issue_url'],
+                                     action='check_existing', replay=True))
+        self.assertEqual(len(self.posts.read_text().splitlines()), 1)
+
+    def test_configure_repo_binds_stdin_url_and_default_dispatch_together(self):
+        self.invoke('configure', '--repo', REPO, stdin=DOT_URL + '\n')
+        first = self.invoke('dispatch', stdin=PROMPT)
+        self.assertEqual(first['repo'], REPO)
+        self.assertEqual(first['dot_url'], DOT_URL)
+        self.assertEqual(first['action'], 'notify_once')
+        retry = self.invoke('quick', 'default', PROMPT)
+        self.assertEqual(retry['id'], first['id'])
+        self.assertIs(retry['replay'], True)
+        self.assertEqual(len(self.posts.read_text().splitlines()), 1)
+
+    def test_default_without_a_repo_never_creates_one(self):
+        self.invoke('configure', stdin=DOT_URL)
+        self.invoke('quick', 'default', PROMPT, success=False)
+        self.assertFalse(self.posts.exists())
+
+    def test_use_repo_checks_account_ownership_and_repo_settings(self):
+        self.invoke('use-repo', REPO, success=False)
+        self.invoke('configure', stdin=DOT_URL)
+        profile = self.state / 'profile.json'
+        before = profile.read_bytes()
+        self.mock_repo('another/private')
+        self.mock_repo('demo/readonly', permissions={'push': False})
+        self.mock_repo('demo/archived', archived=True)
+        self.mock_repo('demo/disabled', disabled=True)
+        self.mock_repo('demo/no-issues', has_issues=False)
+        for repo in ('another/private', 'demo/public', 'demo/readonly', 'demo/archived',
+                     'demo/disabled', 'demo/no-issues'):
+            with self.subTest(repo=repo):
+                self.invoke('use-repo', repo, success=False)
+                self.assertEqual(profile.read_bytes(), before)
+        self.env['LOGIN'] = 'another'
+        self.invoke('use-repo', 'another/private', success=False)
+        self.assertEqual(profile.read_bytes(), before)
+        self.assertFalse(self.posts.exists())
+
+    def test_failed_configure_preserves_previous_repo_and_dot_url(self):
+        self.mock_repo('demo/elsewhere')
+        self.invoke('configure', '--repo', REPO, stdin=DOT_URL)
+        profile = self.state / 'profile.json'
+        before = profile.read_bytes()
+        self.invoke('configure', '--repo', 'demo/public', stdin=DOT_URL + '-other', success=False)
+        self.assertEqual(profile.read_bytes(), before)
+        self.invoke('configure', '--repo', 'demo/elsewhere', stdin='https://chatgpt.com/dots', success=False)
+        self.assertEqual(profile.read_bytes(), before)
+
+    def test_bound_repo_blocks_creation_and_other_repos_before_writing(self):
+        self.mock_repo('demo/elsewhere')
+        self.invoke('configure', '--repo', REPO, stdin=DOT_URL)
+        for args in [('dispatch', '--new', '--repo', 'foo'),
+                     ('dispatch', '--new', '--repo', REPO),
+                     ('dispatch', '--repo', 'demo/elsewhere'),
+                     ('send', '--repo', 'demo/elsewhere'),
+                     ('quick', 'demo/elsewhere', PROMPT)]:
+            with self.subTest(args=args):
+                self.invoke(*args, stdin=PROMPT, success=False)
+                self.assertFalse(self.posts.exists())
+                self.assertFalse(list((self.state / 'tasks').glob('*.json')))
 
     def test_quick_requires_exactly_two_positional_arguments(self):
         self.invoke('configure', stdin=DOT_URL)
