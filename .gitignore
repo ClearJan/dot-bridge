@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
+.env*
+.local/
+*.pending
+.dot-bridge-files.json
+profile.json
+tasks/
+*.log
+*.zip
+*.bundle

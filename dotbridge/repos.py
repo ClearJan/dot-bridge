@@ -1,0 +1,236 @@
+"""GitHub private bases and filtered, history-free local snapshot imports."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+from tempfile import TemporaryDirectory
+import time
+from urllib.parse import quote
+
+from .common import BridgeError, api, private_repo, run, validate_repo
+
+
+_CACHE = (".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
+          ".mypy_cache", ".tox", ".gradle", ".next", ".cache", ".DS_Store", ".idea")
+_NO_IMPORT = {".git", ".gnupg", ".aws", ".ssh", ".docker", ".kube", ".azure", ".terraform"}
+_PRIVATE = re.compile(
+    r"(^|/)(?:\.env(?:$|\.)|\.envrc$|\.npmrc$|\.netrc$|\.pypirc$|\.git-credentials$|"
+    r"\.config/|\.github/(?:actions|workflows)/|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.|$)|"
+    r"(?:credentials?|secrets?|private[-_]?key|service[-_]?account|client[-_]?secret)"
+    r"(?:$|[-_./])|(?:auth|token|cookies)(?:$|\.(?:json|ya?ml|txt|toml|ini)$)|"
+    r"[^/]*(?:firebase-adminsdk|credentials|service[-_]?account|client[-_]?secret)[^/]*\.json$|"
+    r"[^/]*\.(?:key|pem|p12|pfx|jks|keystore|kdbx|tfstate|mobileprovision|sqlite3?|db|"
+    r"bundle|zip|gz|tgz|tar|7z|rar|log)$)", re.I,
+)
+_TOKEN = re.compile(
+    rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
+    rb"(?:gh[pousr]_|github_pat_|sk-(?:proj-|ant-)?|xox[baprs]-)[A-Za-z0-9_-]{16,}|"
+    rb"(?i:authorization\s*:\s*(?:basic|bearer)\s+[\w./+=-]{12,})|"
+    rb"(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{35}|"
+    rb"(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^/\s:@]+:[^/\s@]+@|"
+    rb"""(?im:(?:^|[{,])[ \t]*(?:export[ \t]+)?["']?[\w.-]*"""
+    rb"""(?:password|passwd|token|api[_-]?key|secret|access_key_id)["']?[ \t]*[:=][ \t]*"""
+    rb"""(?:["'][^"'\r\n$<]{6,}["']|[A-Za-z0-9._=/-]{6,}[ \t]*(?:$|[,}#])))"""
+)
+_MAX_FILE = 100 * 1024 * 1024
+
+
+def list_repos() -> list[dict]:
+    """Return writable private personal, collaborator and organization repos."""
+    result = {}
+    page = 1
+    while True:
+        rows = api("user/repos?visibility=private&affiliation=owner,collaborator,"
+                   f"organization_member&sort=updated&per_page=100&page={page}")
+        for item in rows:
+            if (item.get("private") is True and item.get("visibility", "private") == "private"
+                    and (item.get("permissions") or {}).get("push")
+                    and not item.get("archived") and not item.get("disabled")):
+                repo = validate_repo(item["full_name"])
+                result[repo] = {"repo": repo, "description": item.get("description") or "",
+                                "updated": item.get("updated_at") or ""}
+        if len(rows) < 100:
+            return list(result.values())
+        page += 1
+
+
+def _folder(folder: str) -> Path:
+    if not folder or not folder.strip():
+        raise BridgeError("请指定项目文件夹。")
+    root = Path(folder).expanduser().resolve()
+    if (not root.is_dir() or root == root.parent or root == Path.home().resolve()
+            or any(part.lower() in _NO_IMPORT for part in root.parts)):
+        raise BridgeError("请选择具体的项目文件夹，不能选择根目录或整个用户目录。")
+    return root
+
+
+def _git(cwd: Path, *args: str, **kwargs) -> str:
+    return run(["git", *args], cwd=cwd, env={"GIT_ALLOW_PROTOCOL": "https"}, **kwargs)
+
+
+def _same_origin(root: Path, repo: str) -> None:
+    if not (root / ".git").exists():
+        raise BridgeError("同步已有仓库时，请选择该仓库的本地 Git 根目录，或改为新建私库。")
+    origin = _git(root, "config", "--local", "--no-includes", "--get-all",
+                  "remote.origin.url", check=False)
+    if not re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                        + re.escape(repo) + r"(?:\.git)?/?", origin, re.I):
+        raise BridgeError("本地 origin 和所选 GitHub 私库不一致，已停止。请核对项目或新建私库。")
+
+
+def _scan(root: Path, staging: Path, *, copy: bool) -> dict:
+    # Use Git's nested .gitignore rules, including for a non-repository.
+    options = ["ls-files", "-z", "--others", "--exclude-standard", "--deduplicate",
+               *("--exclude=" + name for name in _CACHE)]
+    if (root / ".git").exists():
+        paths = _git(root, *options, "--cached", strip=False)
+    else:
+        paths = _git(root, "--git-dir=" + str(staging / ".git"),
+                     "--work-tree=" + str(root), *options, strip=False)
+    files, skipped = [], []
+    digest = hashlib.sha256()
+    total = 0
+    for name in sorted(set(paths.split("\0")) - {""}):
+        src = root / name
+        if (name.endswith("/") or name.startswith("/") or ".." in Path(name).parts
+                or any(ord(c) < 32 or c == "\\" for c in name)
+                or any(part in _CACHE or part.lower() in _NO_IMPORT for part in Path(name).parts)
+                or _PRIVATE.search(name)):
+            skipped.append(name)
+            continue
+        if not src.is_file() or src.is_symlink() or src.resolve() != src:
+            skipped.append(name)
+            continue
+        meta = src.stat()
+        if not stat.S_ISREG(meta.st_mode) or meta.st_size >= _MAX_FILE:
+            skipped.append(name)
+            continue
+        with os.fdopen(os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)), "rb") as fp:
+            data = fp.read(_MAX_FILE)
+        if len(data) >= _MAX_FILE or _TOKEN.search(data):
+            skipped.append(name)
+            continue
+        executable = bool(meta.st_mode & stat.S_IXUSR)
+        # Unambiguous path, mode and content framing binds the preview to
+        # these exact bytes. The copy below never reopens a previewed source.
+        digest.update(name.encode("utf-8") + b"\0")
+        digest.update(b"x" if executable else b"-")
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+        if copy:
+            dest = staging / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("xb") as out:
+                out.write(data)
+            if executable:
+                dest.chmod(0o700)
+        files.append(name)
+        total += len(data)
+    return {"files": files, "count": len(files), "bytes": total, "skipped": skipped,
+            "digest": digest.hexdigest()}
+
+
+def preview(folder: str) -> dict:
+    root = _folder(folder)
+    with TemporaryDirectory(prefix="dot-preview-") as tmp:
+        staging = Path(tmp)
+        _git(staging, "init", "--quiet", "--template=")
+        return _scan(root, staging, copy=False)
+
+
+def _head(repo: str, branch: str, *, fresh: bool = False) -> str:
+    # A just-created ref can take a moment to appear in GitHub's REST API.
+    # Retry only reads. Never repeat a POST or push on an ambiguous failure.
+    for wait in ((0, 1, 2) if fresh else (0,)):
+        if wait:
+            time.sleep(wait)
+        try:
+            ref = api(f"repos/{repo}/git/ref/heads/{quote(branch, safe='/')}")
+            break
+        except BridgeError as exc:
+            if not fresh or not any(code in str(exc) for code in ("HTTP 404", "HTTP 409")):
+                raise BridgeError(f"无法读取 {repo} 的 {branch}，请确认分支已经初始化并可访问。") from exc
+    else:
+        raise BridgeError(f"暂时无法验证 {repo} 的 {branch}。请核对 GitHub 上已创建的内容。")
+    sha = ref.get("object", {}).get("sha") or ""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise BridgeError("GitHub 未返回可验证的起始提交。")
+    return sha
+
+
+def _publish(staging: Path, repo: str, branch: str, new: bool) -> tuple[str, str]:
+    """Overlay source files on a fetched base. A missing file never means delete."""
+    url = f"https://github.com/{repo}.git"
+
+    def git(*args, **kwargs):
+        return _git(staging, *args, **kwargs)
+
+    parent = []
+    base = branch
+    if not new:
+        git("fetch", "--no-tags", "--depth=1", url, f"refs/heads/{branch}", timeout=300)
+        parent = ["-p", git("rev-parse", "--verify", "FETCH_HEAD^{commit}")]
+        base = "dot/input-" + secrets.token_hex(8)
+
+    # Index only copied files, then overlay them on the original remote tree.
+    git("add", "--force", "--all", "--", ".")
+    if parent:
+        additions = git("ls-files", "-sz", strip=False)
+        git("read-tree", parent[1])
+        git("update-index", "-z", "--index-info", input=additions)
+    tree = git("write-tree")
+    if parent and tree == git("rev-parse", parent[1] + "^{tree}"):
+        return branch, parent[1]
+    sha = git("-c", "user.name=Dot Bridge", "-c", "user.email=dot-bridge@example.invalid",
+              "commit-tree", tree, *parent, "-m", "Import Dot Bridge snapshot")
+    # A large import can outlive the initial visibility check.
+    private_repo(repo)
+    git("-c", "http.followRedirects=false", "push", "--no-follow-tags",
+        url, f"{sha}:refs/heads/{base}", timeout=300)
+    if _head(repo, base, fresh=True) != sha:
+        raise BridgeError(f"远端分支 {base} 与快照不一致，任务未派发。")
+    return base, sha
+
+
+def prepare(repo: str, *, create: bool = False, folder: str | None = None,
+            include_changes: bool = False, expected_digest: str | None = None) -> dict:
+    """Pick a remote base or publish an isolated snapshot without touching the source."""
+    repo = validate_repo(repo)
+    owner, name = repo.split("/")
+    if create:
+        if api("user")["login"].casefold() != owner.casefold():
+            raise BridgeError("仅可在当前登录的个人 GitHub 账号下新建私库。")
+    else:
+        info = private_repo(repo)
+        if info.get("archived") or info.get("disabled") or not (info.get("permissions") or {}).get("push"):
+            raise BridgeError("请选择有写权限且未归档的私有仓库。")
+    if include_changes and not folder:
+        raise BridgeError("选择同步本地文件时，请先指定项目文件夹。")
+    source = _folder(folder) if folder and (create or include_changes) else None
+    if source and not create:
+        _same_origin(source, repo)
+
+    with TemporaryDirectory(prefix="dot-snapshot-") as tmp:
+        staging = Path(tmp)
+        count = 0
+        if source:
+            _git(staging, "init", "--quiet", "--template=")
+            snapshot = _scan(source, staging, copy=True)
+            if expected_digest is not None and snapshot["digest"] != expected_digest:
+                raise BridgeError("预览后项目文件已变化，请重新预览再同步。尚未建库或上传文件。")
+            count = snapshot["count"]
+        if create:
+            api("user/repos", method="POST",
+                data={"name": name, "private": True, "auto_init": not count})
+            info = private_repo(repo)
+        default = info.get("default_branch") or "main"
+        if count:
+            base, sha = _publish(staging, repo, default, create)
+        else:
+            base, sha = default, _head(repo, default, fresh=create)
+        return {"repo": repo, "base": base, "sha": sha, "default_branch": default, "created": create}

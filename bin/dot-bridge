@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+export PATH
+dir=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd)
+if ! python3 -IB -c 'import sys;sys.exit(sys.version_info < (3,9))' 2>/dev/null; then
+    echo '请安装 Python 3.9 或更新版本，然后重新运行此命令。' >&2
+    echo 'https://www.python.org/downloads/' >&2
+    exit 1
+fi
+exec python3 -IB -c 'import sys;sys.path.insert(0,sys.argv.pop(1));from dotbridge.cli import main;sys.exit(main())' "$dir" "$@"

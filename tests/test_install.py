@@ -1,0 +1,166 @@
+"""Exercise the CLI and installer with an isolated home and no network."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from unittest import TestCase
+
+import install
+
+
+RUNTIME = {
+    'SKILL.md', 'agents/openai.yaml', 'bin/dot-bridge',
+    'dotbridge/__init__.py', 'dotbridge/cli.py', 'dotbridge/common.py',
+    'dotbridge/repos.py', 'dotbridge/review.py', 'dotbridge/tasks.py',
+}
+FIRST = RUNTIME | {'web/index.html', 'dotbridge/server.py'}
+SECOND = FIRST | {'install.py', 'github-login.command', 'dotbridge/onboarding.py'}
+
+
+class SkillInstall(TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.codex = self.home / '.agents/skills/dot'
+        self.antigravity = self.home / '.gemini/config/skills/dot'
+
+    def run_installer(self, script, *options):
+        return subprocess.run([sys.executable, '-IB', script, *options], cwd=self.home,
+                              capture_output=True, check=True, env=dict(os.environ, HOME=str(self.home)))
+
+    def assert_runtime(self, root):
+        files = {str(p.relative_to(root)) for p in root.rglob('*') if p.is_file()}
+        self.assertEqual(files, RUNTIME | {str(install.MANIFEST)})
+        self.assertTrue(os.access(root / 'bin/dot-bridge', os.X_OK))
+        self.assertEqual(set(json.loads((root / install.MANIFEST).read_text())), RUNTIME)
+
+    def test_targeted_install_and_reinstall(self):
+        self.assertEqual(install.status(self.home), {'codex': 'missing', 'antigravity': 'missing'})
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual(install.install(self.home, 'codex'), [self.codex])
+        self.assertFalse((self.home / '.gemini').exists())
+        self.assertEqual(install.status(self.home), {'codex': 'installed', 'antigravity': 'missing'})
+        self.assert_runtime(self.codex)
+        result = self.run_installer(install.ROOT / 'install.py', '--target', 'antigravity')
+        self.assertEqual(result.stdout, b'')
+        self.assertEqual(install.status(self.home), {'codex': 'installed', 'antigravity': 'installed'})
+        self.assert_runtime(self.antigravity)
+        help_text = subprocess.run([self.antigravity / 'bin/dot-bridge', '--help'], cwd=self.home,
+                                   env=dict(os.environ, HOME=str(self.home)), capture_output=True,
+                                   check=True).stdout
+        self.assertIn(b'doctor', help_text)
+        inode = (self.codex / 'SKILL.md').stat().st_ino
+        self.assertEqual(install.install(self.home), [self.codex, self.antigravity])
+        self.assertEqual((self.codex / 'SKILL.md').stat().st_ino, inode)
+
+    def test_source_checkout_in_one_slot_can_install_the_other(self):
+        for path in RUNTIME | {'install.py'}:
+            dest = self.codex / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(install.ROOT / path, dest)
+        skill = self.codex / 'SKILL.md'
+        skill.rename(self.home / 'outside')
+        skill.symlink_to(self.home / 'outside')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_installer(self.codex / 'install.py')
+        self.assertFalse(self.antigravity.exists())
+        skill.unlink()
+        (self.home / 'outside').rename(skill)
+        self.run_installer(self.codex / 'install.py')
+        self.assertFalse((self.codex / install.MANIFEST).exists())
+        self.assert_runtime(self.antigravity)
+
+    def previous_release(self, directory, paths):
+        manifest = {}
+        for path in paths:
+            dest = directory / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b'previous release')
+            manifest[path] = hashlib.sha256(dest.read_bytes()).hexdigest()
+        (directory / install.MANIFEST).write_text(json.dumps(manifest))
+
+    def test_updates_both_old_manifests_and_only_removes_tracked_files(self):
+        self.previous_release(self.codex, FIRST)
+        self.previous_release(self.antigravity, SECOND)
+        extras = [self.codex / name for name in ('notes.txt', 'web/notes.txt', 'install.py')]
+        for extra in extras:
+            extra.write_text('personal')
+        self.assertEqual(install.status(self.home), dict.fromkeys(install.TARGETS, 'outdated'))
+        install.install(self.home)
+        self.assertEqual(install.status(self.home), dict.fromkeys(install.TARGETS, 'installed'))
+        self.assert_runtime(self.antigravity)
+        self.assertFalse((self.antigravity / 'web').exists())
+        for path in FIRST - RUNTIME:
+            self.assertFalse((self.codex / path).exists())
+        for extra in extras:
+            self.assertEqual(extra.read_text(), 'personal')
+
+    def test_locally_modified_legacy_files_block_both_updates(self):
+        self.previous_release(self.codex, FIRST)
+        self.previous_release(self.antigravity, SECOND)
+        for name in SECOND - RUNTIME:
+            path = self.antigravity / name
+            path.write_text('edited')
+            with self.assertRaises(SystemExit):
+                install.install(self.home)
+            self.assertEqual(path.read_text(), 'edited')
+            self.assertEqual((self.codex / 'SKILL.md').read_bytes(), b'previous release')
+            self.assertTrue((self.codex / 'web/index.html').exists())
+            path.write_bytes(b'previous release')
+
+    def test_partial_or_extended_manifest_cannot_authorize_deletion(self):
+        for paths in (FIRST | {'install.py'}, SECOND | {'other.txt'}):
+            self.previous_release(self.codex, paths)
+            self.assert_conflict()
+            self.assertTrue((self.codex / 'install.py').is_file())
+
+    def test_edited_skill_is_preserved(self):
+        install.install(self.home, 'codex')
+        skill = self.codex / 'SKILL.md'
+        skill.write_text('personal')
+        self.assert_conflict()
+        self.assertEqual(skill.read_text(), 'personal')
+
+    def assert_conflict(self):
+        self.assertEqual(install.status(self.home)['codex'], 'conflict')
+        with self.assertRaises(SystemExit):
+            install.install(self.home, 'codex')
+
+    def test_symlinks_never_redirect_install(self):
+        outside = self.home / 'other'
+        outside.mkdir()
+        for path in (self.home / '.agents', self.codex.parent, self.codex):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(outside)
+            self.assert_conflict()
+            path.unlink()
+            self.assertEqual(list(outside.iterdir()), [])
+        self.previous_release(self.codex, SECOND)
+        for name in ('bin', 'SKILL.md', 'web', 'web/index.html', '.dot-bridge-files.json'):
+            path = self.codex / name
+            original = outside / path.name
+            path.rename(original)
+            path.symlink_to(original)
+            self.assert_conflict()
+            self.assertTrue(path.is_symlink())
+            path.unlink()
+            original.rename(path)
+
+    def test_preflight_rejects_foreign_directory_before_either_write(self):
+        self.antigravity.mkdir(parents=True)
+        for value in (None, 'bad json', '[]', '{}', '{"../test":null}'):
+            if value is not None:
+                (self.antigravity / install.MANIFEST).write_text(value)
+            with self.assertRaises(SystemExit):
+                install.install(self.home)
+            self.assertFalse(self.codex.exists())
+        with self.assertRaises(SystemExit):
+            install.install(self.home, '../invalid')
+        self.assertEqual(install.install(self.home, 'codex'), [self.codex])
+        (self.codex / 'SKILL.md').unlink()
+        self.assert_conflict()

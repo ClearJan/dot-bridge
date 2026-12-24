@@ -1,0 +1,142 @@
+"""Offline first-run tests with isolated data, simulated CLI tools and no network."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import tempfile
+from unittest import TestCase
+from unittest.mock import patch
+
+from dotbridge import cli, tasks
+from dotbridge.common import BridgeError
+
+
+class Setup(TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        for context in (
+            patch.multiple(tasks, DATA=self.home/'data', PROFILE=self.home/'data/profile.json',
+                           TASKS=self.home/'data/tasks'),
+            patch.object(Path, 'cwd', return_value=self.home),
+            patch.object(cli.shutil, 'which', side_effect=lambda tool: '/fake/' + tool),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+        runner = patch.object(tasks, 'run', return_value='Example')
+        self.run = runner.start()
+        self.addCleanup(runner.stop)
+        self.url = 'https://chatgpt.com/dots/user-001~one'
+
+    def invoke(self, *args, stdin='', ok=True):
+        output, error = io.StringIO(), io.StringIO()
+        with patch('sys.argv', ['dot-bridge', *args]), patch('sys.stdin', io.StringIO(stdin)), \
+                redirect_stdout(output), redirect_stderr(error):
+            code = cli.main()
+        if not ok:
+            self.assertEqual(code, 1)
+            self.assertFalse(output.getvalue())
+            return error.getvalue()
+        self.assertEqual(code, 0, error.getvalue())
+        self.assertFalse(error.getvalue())
+        return output.getvalue().strip()
+
+    def doctor(self):
+        raw = self.invoke('doctor')
+        self.assertNotIn(self.url, raw)
+        self.assertNotIn('dot_url', raw)
+        return json.loads(raw)
+
+    def test_missing_cli_never_creates_data_or_runs_gh(self):
+        with patch.object(cli.shutil, 'which', return_value=None):
+            first = self.doctor()
+        self.assertFalse(first['gh'])
+        self.assertFalse(first['setup']['ready'])
+        self.assertIn('GitHub CLI', first['setup']['github_error'])
+        self.run.assert_not_called()
+        self.assertFalse(tasks.DATA.exists())
+
+    def test_missing_login_is_actionable_and_errors_are_private(self):
+        self.run.side_effect = BridgeError(self.url + ' ghp_' + 's'*32)
+        state = self.doctor()['setup']
+        self.assertFalse(state['ready'])
+        self.assertIn('gh auth login', state['github_error'])
+        self.assertNotIn('ghp_', state['github_error'])
+        self.assertEqual(state['dot_status'], 'unverified')
+        self.invoke('configure', '--dot-url', self.url, ok=False)
+        self.assertFalse(tasks.DATA.exists())
+
+    def test_remote_first_run_and_rebind_maintain_channel(self):
+        first = self.doctor()
+        self.assertFalse(first['setup']['ready'])
+        self.assertEqual(first['login'], 'Example')
+        self.assertEqual(first['setup']['dot_status'], 'missing')
+        self.assertIn('configure', first['setup']['next_step'])
+        self.assertIn('python', first)
+        self.assertEqual(self.run.call_count, 1)
+        self.assertLessEqual(self.run.call_args.kwargs['timeout'], 10)
+        self.assertFalse(tasks.DATA.exists())
+        result = self.invoke('configure', stdin=self.url+'/?ref=abc#secret\n')
+        self.assertEqual(json.loads(result), dict(login='Example', dot_configured=True))
+        old = tasks.profile()
+        self.assertEqual(old['dot_url'], self.url)
+        self.assertEqual(self.invoke('destination'), self.url)
+        with patch.object(cli, 'git_path', return_value=None):
+            state = self.doctor()['setup']
+            self.assertTrue(state['ready'])
+            self.assertFalse(state['git'])
+            self.assertEqual(state['dot_status'], 'configured')
+        self.invoke('configure', '--dot-url', self.url+'2')
+        self.assertEqual(tasks.profile(), dict(old, dot_url=self.url+'2'))
+
+    def test_invalid_stored_address_distinct_from_legacy_placeholder(self):
+        self.invoke('configure', '--dot-url', self.url)
+        old = tasks.profile()
+        for address, status in [(tasks.DOT, 'missing'), ('https://example.org', 'invalid')]:
+            tasks.save(tasks.PROFILE, dict(old, dot_url=address))
+            before = tasks.PROFILE.read_bytes()
+            state = self.doctor()['setup']
+            self.assertEqual(state['dot_status'], status)
+            self.assertFalse(state['ready'])
+            self.invoke('destination', ok=False)
+            self.assertEqual(tasks.PROFILE.read_bytes(), before)
+
+    def test_wrong_or_ambiguous_destination_does_not_replace_binding(self):
+        self.invoke('configure', '--dot-url', self.url)
+        before = tasks.PROFILE.read_bytes()
+        self.run.reset_mock()
+        for url in (tasks.DOT, tasks.DOT+'/', 'https://chatgpt.com/c/example', tasks.DOT+'/new',
+                    self.url+'/other', self.url+'%2fsecret', self.url.replace('https:', 'http:'),
+                    'https://evil.test@chatgpt.com/dots/wrong', 'https://chatgpt.com.evil.test/dots/wrong',
+                    'https://chatgpt.com/dots/test\nabc', 'https://[bad/', self.url+'\\x', ''):
+            with self.subTest(url=url):
+                self.invoke('configure', stdin=url, ok=False)
+        self.run.assert_not_called()
+        self.assertEqual(tasks.PROFILE.read_bytes(), before)
+
+    def test_no_binding_no_remote_or_local_writes(self):
+        with patch.object(tasks.repos, 'prepare') as create, self.assertRaises(BridgeError):
+            tasks.send(repo='demo', create=True, prompt='write tests')
+        create.assert_not_called()
+        self.invoke('destination', ok=False)
+        self.assertEqual(self.invoke('list'), '[]')
+        self.assertFalse(tasks.DATA.exists())
+
+    def test_account_changed_cannot_access_or_overwrite_existing_binding(self):
+        self.invoke('configure', '--dot-url', self.url)
+        old = tasks.PROFILE.read_bytes()
+        self.run.return_value = 'Another'
+        state = self.doctor()
+        self.assertFalse(state['setup']['ready'])
+        self.assertIn('gh auth switch', state['setup']['github_error'])
+        self.invoke('destination', ok=False)
+        self.invoke('configure', '--dot-url', self.url+'2', ok=False)
+        self.assertEqual(tasks.PROFILE.read_bytes(), old)
+
+    def test_local_origin_does_not_leak_credentials(self):
+        (self.home/'.git').mkdir()
+        self.run.side_effect = ['git@github.com:Example/test.git', 'Example',
+                                'https://secret@github.com/Example/test.git', 'Example']
+        self.assertEqual(self.doctor()['repo'], 'Example/test')
+        self.assertEqual(self.doctor()['repo'], '')
