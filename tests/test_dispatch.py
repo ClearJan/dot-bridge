@@ -112,3 +112,45 @@ class Handoff(TestCase):
                 with self.subTest(command=args[0]), self.assertRaises(BridgeError):
                     self.invoke(*args)
         self.assertEqual(len(self.created), 1)
+
+    def test_resume_verifies_original_ticket_and_never_reposts(self):
+        first = tasks.send(**self.req, direct=True)
+        source = dict(self.created[0], user={'login': 'User'}, number=42, state='open', comments=0)
+        with patch.object(tasks.review, 'status', return_value={'state': 'queued'}) as status, \
+                patch.object(tasks, 'api', return_value=source) as read:
+            self.assertEqual(first, self.invoke('resume', first['id']))
+            read.assert_called_once_with('repos/User/private/issues/42')
+            for change in (dict(comments=1), dict(state='closed'), dict(number=12), dict(body='changed'),
+                           dict(title='changed'), dict(user={'login': 'other'}), dict(pull_request={})):
+                read.return_value = dict(source, **change)
+                with self.subTest(change=change), self.assertRaises(BridgeError):
+                    self.invoke('resume', first['id'])
+            read.reset_mock()
+            for state in ('working', 'blocked', 'changed', 'open', 'merged', 'closed'):
+                status.return_value = dict(state=state, message='stop')
+                with self.subTest(state=state), self.assertRaises(BridgeError):
+                    self.invoke('resume', first['id'])
+            read.assert_not_called()
+        self.assertEqual(len(self.created), 1)
+
+    def test_resume_after_rebinding_stops_before_reading_remote(self):
+        first = tasks.send(**self.req, direct=True)
+        tasks.configure('https://chatgpt.com/dots/other')
+        with patch.object(tasks.review, 'status') as check, self.assertRaises(BridgeError):
+            self.invoke('resume', first['id'])
+        check.assert_not_called()
+        self.assertNotIn('dot_url', tasks.send(**self.req, direct=True))
+
+    def test_dispatch_current_requires_known_origin(self):
+        with patch.object(tasks, 'local_repo', return_value=''):
+            with self.assertRaises(BridgeError):
+                self.invoke('dispatch', '--prompt', 'test')
+            with self.assertRaises(BridgeError):
+                self.invoke('dispatch', '--new', '--prompt', 'test')
+            self.assertFalse(self.created)
+        with patch.object(tasks, 'local_repo', return_value=self.req['repo']):
+            first = self.invoke('dispatch', '--prompt', 'test')
+        second = self.invoke('dispatch', '--repo', self.req['repo'], '--prompt', 'test')
+        self.assertEqual(first['id'], second['id'])
+        self.assertTrue(second['replay'])
+        self.assertEqual(len(self.created), 1)

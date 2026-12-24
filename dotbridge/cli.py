@@ -72,11 +72,18 @@ def execute(args):
         return repos.list_repos()
     if cmd == 'preview':
         return repos.preview(args.folder)
-    if cmd == 'send':
+    if cmd == 'resume':
+        return tasks.resume(args.id)
+    if cmd in ('dispatch', 'send'):
+        repo = args.repo
+        if repo is None and not args.new:
+            repo = tasks.local_repo(str(Path.cwd()))
+        if not repo:
+            raise BridgeError('请用 --repo 指定目标私库。')
         if args.folder and not args.digest:
             raise BridgeError('上传前请执行 preview，核对清单并传入 --digest。')
         prompt = args.prompt if args.prompt is not None else sys.stdin.read()
-        return tasks.send(repo=args.repo, create=args.new, folder=args.folder,
+        return tasks.send(repo=repo, direct=cmd == 'dispatch', create=args.new, folder=args.folder,
                           include_changes=bool(args.folder), digest=args.digest, title=args.title,
                           prompt=prompt, request_id=args.request_id)
     if cmd == 'list':
@@ -103,16 +110,18 @@ def parser():
     sub.add_parser('repos', help='列出可写私库')
     prev = sub.add_parser('preview', help='预览项目文件，不上传')
     prev.add_argument('folder')
-    send = sub.add_parser('send', help='创建私库工单，未传 --prompt 时读取标准输入')
-    send.add_argument('--repo', required=True, help='OWNER/NAME')
-    send.add_argument('--new', action='store_true', help='新建当前账号下的私库')
-    send.add_argument('--folder')
-    send.add_argument('--digest')
-    send.add_argument('--title', default='')
-    send.add_argument('--prompt')
-    send.add_argument('--request-id')
+    for cmd, help_text in [('dispatch', '一次建单并返回浏览器通知参数，重复请求仅返回原单'),
+                           ('send', '仅建单，不返回 Dot 地址')]:
+        send = sub.add_parser(cmd, help=help_text)
+        send.add_argument('--repo', required=cmd == 'send', help='OWNER/NAME')
+        send.add_argument('--new', action='store_true', help='新建当前账号下的私库')
+        send.add_argument('--folder')
+        send.add_argument('--digest')
+        send.add_argument('--title', default='')
+        send.add_argument('--prompt')
+        send.add_argument('--request-id')
     sub.add_parser('list', help='当前账号的本机任务记录')
-    for cmd in ['status', 'diff', 'handoff', 'checkout']:
+    for cmd in ['resume', 'status', 'diff', 'handoff', 'checkout']:
         s = sub.add_parser(cmd)
         s.add_argument('id')
         if cmd == 'checkout':
