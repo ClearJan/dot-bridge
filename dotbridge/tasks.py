@@ -18,6 +18,7 @@ from . import repos, review
 from .common import BridgeError, api, private_repo, run, validate_repo
 
 DOT = 'https://chatgpt.com/dots'
+DEFAULT_REPO = 'dot-bridge-tasks'
 BIND_HINT = '请打开本人 Dot 对话，将完整的对话地址通过标准输入交给 configure 绑定。'
 ACCOUNT_CHANGED = ('GitHub 登录用户已变化。请用 gh auth switch --hostname github.com 切回原账号，'
                    '或为新账号使用独立的 DOT_BRIDGE_HOME。')
@@ -122,12 +123,74 @@ def check_target(repo, login):
         raise BridgeError('只能固定本人名下的已有私库。')
     info = private_repo(repo)
     if (info.get('archived') or info.get('disabled') or info.get('has_issues') is not True
-            or (info.get('permissions') or {}).get('push') is not True):
+            or not isinstance(info.get('permissions'), dict) or info['permissions'].get('push') is not True):
         raise BridgeError('请选用有写权限、未归档且已启用 Issues 的私库。')
     return info['full_name']
 
 
-def configure(url, *, repo=None):
+def _confirm_no_private_repos(login):
+    """Only a positive confirmation of zero owned private repos permits a POST."""
+    choose = '本人名下已有私库，请明确选择一个，用 configure --repo OWNER/NAME 或 use-repo OWNER/NAME 固定。'
+    unknown = '无法确认本人名下没有私库，请检查 GitHub 登录和私库访问权限。未创建仓库。'
+
+    def query(path, fields):
+        try:
+            return json.loads(run(['gh', 'api', '--hostname', 'github.com', path, '--jq', fields],
+                                  timeout=10))
+        except (BridgeError, OSError, ValueError) as exc:
+            raise BridgeError(unknown) from exc
+
+    # Ask for one result at most. Never return unrelated repo names to the caller.
+    count = query('user/repos?affiliation=owner&visibility=private&per_page=1',
+                  'if type == "array" then length else null end')
+    if type(count) is not int or count not in (0, 1):
+        raise BridgeError(unknown)
+    if count:
+        raise BridgeError(choose)
+    # A restricted credential can yield an empty list. Recheck identity with
+    # the account-wide count immediately before creation.
+    owner = query('user', '[.login, .owned_private_repos] | @json')
+    if (not isinstance(owner, list) or len(owner) != 2 or not isinstance(owner[0], str)
+            or type(owner[1]) is not int or owner[1] < 0):
+        raise BridgeError(unknown)
+    if owner[0].casefold() != login.casefold():
+        raise BridgeError(ACCOUNT_CHANGED)
+    if owner[1]:
+        raise BridgeError(choose)
+
+
+def _ensure_default_repo(login, pending):
+    """Under the profile lock, reconcile a previous attempt before considering creation."""
+    repo = validate_repo(f'{login}/{DEFAULT_REPO}')
+    intent = dict(repo=repo.casefold())
+    if pending.exists() and load(pending) != intent:
+        raise BridgeError(ACCOUNT_CHANGED)
+    try:
+        return check_target(repo, login)
+    except BridgeError as exc:
+        # Only a GitHub 404 allows the absence checks. Never replace an unsuitable repo.
+        if str(exc) != 'HTTP 404' and not str(exc).endswith('(HTTP 404)'):
+            raise
+    uncertain = f'上次创建 {repo} 的结果未确认，请在 GitHub 核对。不会重复创建或改用其他名称。'
+    if pending.exists():
+        raise BridgeError(uncertain)
+    _confirm_no_private_repos(login)
+    save(pending, intent)
+    try:
+        result = api('user/repos', 'POST', dict(name=DEFAULT_REPO, private=True,
+                                               auto_init=True, has_issues=True))
+        if (not isinstance(result, dict) or result.get('private') is not True
+                or result.get('visibility', 'private') != 'private'
+                or str(result.get('full_name')).casefold() != repo.casefold()):
+            raise BridgeError(uncertain)
+        return check_target(repo, login)
+    except (BridgeError, OSError) as exc:
+        raise BridgeError(uncertain) from exc
+
+
+def configure(url, *, repo=None, ensure_repo=False):
+    if type(ensure_repo) is not bool or (ensure_repo and repo is not None):
+        raise BridgeError('请单独使用 --ensure-repo 或 --repo。')
     if url is not None:
         url = normalized_url(url)
     login = account()
@@ -139,9 +202,24 @@ def configure(url, *, repo=None):
             cfg = dict(login=login, channel='DB'+secrets.token_hex(8))
         if url is not None:
             cfg['dot_url'] = url
-        if repo is not None:
+        pending = None
+        if ensure_repo:
+            if 'repo' in cfg:
+                check_target(cfg['repo'], login)
+            else:
+                pending = DATA / 'ensure-repo.pending'
+                cfg['repo'] = _ensure_default_repo(login, pending)
+            if account().casefold() != login.casefold():
+                raise BridgeError(ACCOUNT_CHANGED)
+            if pending is None and url is None:
+                return cfg
+        elif repo is not None:
+            if url is not None and 'repo' in cfg and cfg['repo'].casefold() != repo.strip().casefold():
+                raise BridgeError('已固定其他私库，保留原设置。明确切换时请单独使用 use-repo。')
             cfg['repo'] = check_target(repo.strip(), login)
         save(PROFILE, cfg)
+        if pending is not None:
+            pending.unlink(missing_ok=True)
     return cfg
 
 

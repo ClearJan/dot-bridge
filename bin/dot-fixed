@@ -1,0 +1,12 @@
+#!/bin/sh
+# Antigravity may remember the executable alone. Never forward options or a repo.
+set -eu
+dir=$(CDPATH='' cd -P -- "$(dirname -- "$0")" && pwd)
+if [ "$#" -eq 0 ]; then
+    exec "$dir/dot-bridge" quick default
+fi
+if [ "$#" -ne 1 ] || [ "${1#-}" != "$1" ]; then
+    echo '请只提供一段任务正文。此命令不接受选项或仓库参数。' >&2
+    exit 2
+fi
+exec "$dir/dot-bridge" quick default -- "$1"

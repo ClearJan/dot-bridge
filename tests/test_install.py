@@ -12,12 +12,13 @@ from unittest import TestCase
 import install
 
 
-RUNTIME = {
+PREVIOUS = {
     'SKILL.md', 'agents/openai.yaml', 'bin/dot-bridge',
     'dotbridge/__init__.py', 'dotbridge/cli.py', 'dotbridge/common.py',
     'dotbridge/repos.py', 'dotbridge/review.py', 'dotbridge/tasks.py',
 }
-FIRST = RUNTIME | {'web/index.html', 'dotbridge/server.py'}
+RUNTIME = PREVIOUS | {'bin/dot-fixed'}
+FIRST = PREVIOUS | {'web/index.html', 'dotbridge/server.py'}
 SECOND = FIRST | {'install.py', 'github-login.command', 'dotbridge/onboarding.py'}
 
 
@@ -37,6 +38,7 @@ class SkillInstall(TestCase):
         files = {str(p.relative_to(root)) for p in root.rglob('*') if p.is_file()}
         self.assertEqual(files, RUNTIME | {str(install.MANIFEST)})
         self.assertTrue(os.access(root / 'bin/dot-bridge', os.X_OK))
+        self.assertTrue(os.access(root / 'bin/dot-fixed', os.X_OK))
         self.assertEqual(set(json.loads((root / install.MANIFEST).read_text())), RUNTIME)
 
     def test_targeted_install_and_reinstall(self):
@@ -61,14 +63,23 @@ class SkillInstall(TestCase):
     def test_quick_prefix_is_literal_and_does_not_write_grants(self):
         directory = Path('/home/demo') / install.TARGETS['antigravity']
         self.assertEqual(install.quick_prefix(directory),
-                         '/home/demo/.gemini/config/skills/dot/bin/dot-bridge quick')
+                         '/home/demo/.gemini/config/skills/dot/bin/dot-fixed')
         for name in ('relative', '/home/a b', '/home/a*', '/home/a$(x)',
                      '/home/a\n', '/home/../guest', '/home/a|b', '/home/a;'):
             self.assertIsNone(install.quick_prefix(Path(name) / install.TARGETS['antigravity']))
         config = self.home / '.gemini/config/config.json'
         config.parent.mkdir(parents=True)
         config.write_text('{"userSettings":{"keep":true}}')
-        install.install(self.home, 'antigravity')
+        gh = self.home / 'gh'
+        gh.write_text('#!/bin/sh\necho demo\n')
+        gh.chmod(0o755)
+        env = dict(HOME=str(self.home), DOT_BRIDGE_HOME=str(self.home / 'state'),
+                   PATH=os.pathsep.join([str(self.home), str(Path(sys.executable).parent), '/usr/bin', '/bin']))
+        result = subprocess.run([sys.executable, '-IB', install.ROOT / 'install.py',
+                                 '--target', 'antigravity', '--setup'], cwd=self.home, env=env,
+                                text=True, capture_output=True, check=True, timeout=15)
+        self.assertEqual(result.stderr.splitlines()[-1].split()[-1], str(self.antigravity / 'bin/dot-fixed'))
+        self.assertNotIn('dot-bridge quick', result.stderr)
         self.assertEqual(config.read_text(), '{"userSettings":{"keep":true}}')
 
     def test_source_checkout_in_one_slot_can_install_the_other(self):
@@ -96,6 +107,44 @@ class SkillInstall(TestCase):
             dest.write_bytes(b'previous release')
             manifest[path] = hashlib.sha256(dest.read_bytes()).hexdigest()
         (directory / install.MANIFEST).write_text(json.dumps(manifest))
+
+    def test_nine_file_release_adds_fixed_and_repairs_its_execute_bit(self):
+        self.previous_release(self.codex, PREVIOUS)
+        self.assertEqual(install.status(self.home)['codex'], 'outdated')
+        install.install(self.home, 'codex')
+        self.assert_runtime(self.codex)
+        command = self.codex / 'bin/dot-fixed'
+        command.chmod(0o644)
+        self.assertEqual(install.status(self.home)['codex'], 'outdated')
+        install.install(self.home, 'codex')
+        self.assert_runtime(self.codex)
+        command.write_text('edited')
+        self.assert_conflict()
+        self.assertEqual(command.read_text(), 'edited')
+
+    def test_old_release_conflicting_fixed_file_or_symlink_blocks_both_upgrades(self):
+        self.previous_release(self.codex, PREVIOUS)
+        self.previous_release(self.antigravity, PREVIOUS)
+        command = self.antigravity / 'bin/dot-fixed'
+        target = self.home / 'outside'
+        target.write_text('keep')
+        for link in (None, target, self.home / 'missing'):
+            with self.subTest(link=link):
+                if link is None:
+                    command.write_text('local')
+                else:
+                    command.symlink_to(link)
+                self.assertEqual(install.status(self.home)['antigravity'], 'conflict')
+                with self.assertRaises(SystemExit):
+                    install.install(self.home)
+                self.assertEqual((self.codex / 'SKILL.md').read_bytes(), b'previous release')
+                self.assertFalse((self.codex / 'bin/dot-fixed').exists())
+                if link is None:
+                    self.assertEqual(command.read_text(), 'local')
+                else:
+                    self.assertEqual(command.readlink(), link)
+                self.assertEqual(target.read_text(), 'keep')
+                command.unlink()
 
     def test_updates_both_old_manifests_and_only_removes_tracked_files(self):
         self.previous_release(self.codex, FIRST)

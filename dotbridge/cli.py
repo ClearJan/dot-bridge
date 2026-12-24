@@ -37,12 +37,13 @@ def doctor():
         try:
             login = tasks.account()
             cfg = tasks.read_profile(login)
+            if cfg is not None:
+                target = cfg.get('repo', '')
             if cfg is None or cfg.get('dot_url') == tasks.DOT:
                 status = 'missing'
                 next_step = tasks.BIND_HINT
             elif tasks.is_bound(cfg.get('dot_url')):
                 status = 'configured'
-                target = cfg.get('repo', '')
             else:
                 status = 'invalid'
                 next_step = '已保存的 Dot 地址无效。请与本人核对原对话后再运行 configure 更新绑定。'
@@ -61,11 +62,14 @@ def execute(args):
     cmd = args.command
     if cmd == 'doctor':
         return doctor()
-    if cmd in ('configure', 'use-repo'):
+    if cmd in ('configure', 'use-repo', 'ensure-repo'):
         url = getattr(args, 'dot_url', None)
+        ensure = cmd == 'ensure-repo' or getattr(args, 'ensure_repo', False)
+        if ensure and url is not None:
+            raise BridgeError('使用 --ensure-repo 时请从标准输入提供 Dot 地址。')
         if cmd == 'configure' and url is None:
             url = sys.stdin.read(4098).removesuffix('\n').removesuffix('\r')
-        cfg = tasks.configure(url, repo=args.repo)
+        cfg = tasks.configure(url, repo=getattr(args, 'repo', None), ensure_repo=ensure)
         result = {'login': cfg['login'], 'dot_configured': True}
         if cfg.get('repo'):
             result['repo'] = cfg['repo']
@@ -77,6 +81,14 @@ def execute(args):
     if cmd == 'preview':
         return repos.preview(args.folder)
     if cmd == 'quick':
+        if args.prompt is None:
+            if args.repo != 'default':
+                raise BridgeError('请提供任务正文。只有 quick default 可以省略正文做只读检查。')
+            cfg = tasks.profile()
+            if not cfg.get('repo'):
+                raise BridgeError('尚未固定私库，请先用 use-repo OWNER/NAME 设置。')
+            repo = tasks.check_target(cfg['repo'], cfg['login'])
+            return dict(action='ready', repo=repo, login=cfg['login'], dot_configured=True)
         return tasks.send(repo=args.repo, prompt=args.prompt, direct=True, owner_only=True)
     if cmd == 'resume':
         return tasks.resume(args.id)
@@ -108,19 +120,24 @@ def parser():
     p = argparse.ArgumentParser(prog='dot-bridge', description='Dot 聊天技能 · GitHub 私库派单与取回')
     sub = p.add_subparsers(dest='command', required=True)
     sub.add_parser('doctor', help='只读检查工具、GitHub 身份与本机绑定')
-    setup = sub.add_parser('configure', help='绑定本人 Dot 对话，未传 --dot-url 时读取标准输入')
+    setup = sub.add_parser('configure', help='绑定本人 Dot 对话，未传 --dot-url 时读取标准输入',
+                           allow_abbrev=False)
     setup.add_argument('--dot-url', metavar='URL')
-    setup.add_argument('--repo', help='绑定时同时固定一个已有私库')
+    target = setup.add_mutually_exclusive_group()
+    target.add_argument('--repo', help='绑定时同时固定一个已有私库')
+    ensure_help = f'复用固定私库或本人 {tasks.DEFAULT_REPO}，仅在本人没有私库时创建该专用私库'
+    target.add_argument('--ensure-repo', action='store_true', help=ensure_help + '，Dot 地址从标准输入读取')
+    sub.add_parser('ensure-repo', help='已绑定 Dot 时，' + ensure_help)
     single = sub.add_parser('use-repo', help='固定或切换唯一派单私库，不建库也不发单')
     single.add_argument('repo', metavar='OWNER/NAME')
     sub.add_parser('destination', help='验证 GitHub 身份后读取已绑定的 Dot 对话地址')
     sub.add_parser('repos', help='列出可写私库')
     prev = sub.add_parser('preview', help='预览项目文件，不上传')
     prev.add_argument('folder')
-    quick = sub.add_parser('quick', help='仅向本人已有私库派单，不接受新建、同步或配置选项',
+    quick = sub.add_parser('quick', help='仅向本人已有私库派单，单独运行 quick default 只读核验固定私库',
                            allow_abbrev=False)
     quick.add_argument('repo', metavar='OWNER/NAME|default')
-    quick.add_argument('prompt', metavar='TASK')
+    quick.add_argument('prompt', metavar='TASK', nargs='?')
     for cmd, help_text in [('dispatch', '一次建单并返回浏览器通知参数，重复请求仅返回原单'),
                            ('send', '仅建单，不返回 Dot 地址')]:
         send = sub.add_parser(cmd, help=help_text)

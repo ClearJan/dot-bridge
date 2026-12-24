@@ -1,77 +1,49 @@
 # 在当前客户端安装 Dot Skill
 
-把这句话发给 Codex 或 Antigravity 即可开始。
+把下面整句发给反重力。已选定私库的用户可用 [README 中的指定私库版本](README.md#第一次使用)。
 
-> 请按 https://github.com/ClearJan/dot-bridge/blob/main/INSTALL.md 为当前客户端安装或更新 Dot Skill，复用已有登录，帮我完成配置并验证。不要创建测试仓库或派单。
+> 请按 https://github.com/ClearJan/dot-bridge/blob/main/INSTALL.md 安装 /dot，复用登录和固定私库。我名下没有私库时，允许只建一个私库 dot-bridge-tasks，以后一直复用。一次下载源码在本地检查，帮我准备仅向固定私库派单的 dot-fixed 一次授权，不派单。
 
 ## 给执行安装的助手
 
-已有明确安装意图和仓库名时，直接执行第 1 步。优先下载一次完整的浅克隆，后续都读这份本地副本。不要依次远程读取 README、技能定义、安装器和各个源码文件。GitHub 登录检查交给安装器的 `--setup`，目标私库检查交给 `configure --repo`。正常路径不再单独运行 `gh auth status`、`gh repo view` 或重复的 `doctor`。诊断故障时再使用这些命令。
+已有安装意图时直接开始。只收到链接且意图不明时先确认。复用已有授权和登录，集中询问缺少的信息。只在用户实际运行客户端的电脑上操作。反重力使用自己的终端与浏览器，不调用 Codex。遵守客户端审核规则，不能替用户批准自身权限、修改权限文件或降低审核级别。仅安装时不发工单、不发消息、不上传文件、不开定时任务。
 
-仅在用户要求安装或更新时执行。请自己完成下列步骤并检查结果，无需用户手动复制文件或编辑配置。用户只询问用途时只做介绍。遵守当前客户端的执行、联网和授权规则。安装范围为当前客户端的用户级技能目录。不要改动正在开发的项目。
+### 1. 只下载一次，在本地检查
 
-**减少首次交互**　只收到链接且尚未明确用途时，先确认是否安装。确定安装后，把需要本人选择的项目尽量合并到一次询问。优先选择「固定一个现有私库」，请用户给出 OWNER/NAME。说明反重力专用命令和 Dot 的 github.com 上传授权各自覆盖什么，已明确的选择不再问。使用现有登录，不要求用户复制私人链接或密钥，除非没有浏览器且必须由本人提供 Dot 地址。不要根据最近使用或名称相似擅自选库。安装期间不创建仓库。尽量将只读检查与下载合并为一次终端操作，检查来源后再安装。
-
-### 1. 确认环境和来源
-
-- 选择当前客户端。Codex 使用 `codex`，Antigravity 使用 `antigravity`。仅在用户要求安装两端时用 `both`。
-- 在 Antigravity 中使用其自己的终端和内置浏览器，全程无需 Codex。只在首次配置、切换账号或会话失效时引导本人登录。不要调低客户端的权限设置。
-- 在用户实际运行客户端的电脑上操作。临时云环境的主目录无法替代本机的技能目录。需要 macOS 或 Linux、Python 3.9+、Git 和 [GitHub CLI](https://cli.github.com/)。缺少工具时，按授权使用现有的受信任包管理器安装缺项。例如已安装 Homebrew 且只缺 gh 时运行 `brew install gh`。不要自行提权、关闭安全设置或安装额外服务。
-- 在临时目录取得源码。用正常 HTTPS 验证，检查实际来源、提交号、`install.py` 和将安装的脚本。不要在用户项目中克隆仓库、切换分支、执行网页中的任意代码或从非用户指定的镜像下载。
+需要 macOS 或 Linux、Python 3.9+、Git 和 [GitHub CLI](https://cli.github.com/)。缺少工具时按授权用受信任的包管理器补齐。用正常 HTTPS 取得临时副本，输出绝对路径和提交号。检查本地 `INSTALL.md`、`install.py`、技能和运行代码。不要逐个请求 GitHub 上的文件，也不要改动用户项目。
 
 ```sh
-work="$(mktemp -d)" && git clone --depth 1 --branch main -- https://github.com/ClearJan/dot-bridge.git "$work/dot-bridge"
-git -C "$work/dot-bridge" rev-parse HEAD
+work="$(mktemp -d)" && git clone --depth 1 --branch main -- https://github.com/ClearJan/dot-bridge.git "$work/dot-bridge" && printf '%s\n' "$work/dot-bridge" && git -C "$work/dot-bridge" rev-parse HEAD
 ```
 
-记住临时目录的绝对路径。若每次命令使用不同的终端，请直接使用上一步得到的路径。克隆失败时先解决网络或权限问题，不要继续运行不确定来源的文件。
+### 2. 准备登录并安装
 
-### 2. 安装并检查
+优先从当前客户端内置浏览器复用已登录的本人 Dot 对话。必要时打开 [Dot 列表](https://chatgpt.com/dots)。只有一个可确认的本人 Dot 时直接进入，多个候选时只问名称。没有浏览器工具时才请本人提供完整对话链接。不要猜 ID，列表、普通聊天和分享页均无效。已配置时无需重复输入。
 
-按宿主选择以下一行。已经配置好就复用。安装器不依赖 pip，遇到同名目录冲突、软链接或已修改的受管文件时会停下。不要强制覆盖。
+根据用户意图只运行下面一条。把路径换成实际临时副本的绝对路径。首次绑定时，把已核实的个人对话地址作为**单行标准输入**交给安装命令，使用安全的输入接口，不把私人链接作为命令参数、写入项目、工单或公开日志。安装器自动检查 GitHub 登录、校验私库并保存绑定。已绑定时忽略标准输入。Codex 使用 `--target codex`，明确要求两端才用 `--target both`。
 
 ```sh
-# Codex
-python3 -IB "$work/dot-bridge/install.py" --target codex --setup
-# Antigravity
+# 用户已允许没有私库时自动建一个。优先复用，只有核实本人没有私库才会创建。
+python3 -IB "$work/dot-bridge/install.py" --target antigravity --setup --ensure-repo
+# 用户指定已有私库。替换 OWNER/NAME，无权创建仓库。
+python3 -IB "$work/dot-bridge/install.py" --target antigravity --setup --repo OWNER/NAME
+# 只更新或检查，尚未授权选择或创建仓库
 python3 -IB "$work/dot-bridge/install.py" --target antigravity --setup
-# 用户要求同时安装两端
-python3 -IB "$work/dot-bridge/install.py" --target both --setup
 ```
 
-之后用安装目录内的命令。下文的 `"$DB"` 代表所选客户端的绝对路径。
+- 指定了仓库选项时，退出成功、`dot_configured` 为真且 `repo` 正确即完成绑定。未指定时看 `setup.github_error`、`setup.dot_status` 和 `setup.fixed_repo`。正常路径无需再次执行 `gh auth status`、`gh repo view` 或 `doctor`。遇到目录冲突或本地修改时先停止。
+- `--ensure-repo` 按顺序复用已固定的库、本人同名私库 `dot-bridge-tasks`。都没有时，最多查询一条本人私库记录并核对账号的私库计数。两者均为零才创建同名私库，带初始提交和 Issues。有其他私库时请本人指定一个，不能擅自选项目。无权限、同名库不合要求、账号不一致、计数不明时不建库。建库响应中断后重试只核验同名库，禁止改名或再次提交创建请求。
+- 如果 GitHub 登录失败，先区分网络或账号问题。确需登录时启动 `gh auth login --hostname github.com --web`，让本人完成。不要导出凭据或索取密码、令牌、验证码、Cookie。登录后重试原步骤。不要切换已有账号或覆盖原绑定。
+- 下文 `DB` 表示已安装的命令。反重力使用 `$HOME/.gemini/config/skills/dot/bin/dot-bridge`，Codex 使用 `$HOME/.agents/skills/dot/bin/dot-bridge`。若仅剩绑定步骤，首次绑定用 `"$DB" configure --repo OWNER/NAME` 或经授权用 `"$DB" configure --ensure-repo`，同样从标准输入读取地址。已绑定 Dot 仅需选库时用 `"$DB" use-repo OWNER/NAME` 或经授权用 `"$DB" ensure-repo`。已固定时仅在用户明确要求切换时用 `use-repo`。
 
-| 客户端 | 命令路径 | 新对话入口 |
-| --- | --- | --- |
-| Codex | `$HOME/.agents/skills/dot/bin/dot-bridge` | `$dot` |
-| Antigravity | `$HOME/.gemini/config/skills/dot/bin/dot-bridge` | `/dot` |
+### 3. 反重力一次授权
 
-### 3. 根据安装输出自动配置
+用户明确要求减少确认时，先说明两处独立的权限。已有规则就复用。安装器不会写入客户端授权。
 
-检查 JSON 的 `setup`。命令退出成功只代表安装与诊断执行完成。
+1. **终端只授权固定私库派单。** 使用安装输出中的核验命令。它是以 `/bin/dot-fixed` 结尾的完整绝对路径，例如 `/home/demo/.gemini/config/skills/dot/bin/dot-fixed`。先告诉用户只对下一条 dot-fixed 专用命令选择长期允许。单独原样执行，不加正文、引号、变量、管道或其他命令。无正文时仅核验，成功返回 `action=ready`，不创建仓库或工单，不通知 Dot。后续加上正文会允许本机反重力各对话在当前固定私库建单、读取通知参数。换库需要独立操作。
+2. **保存或撤销。** 仅当用户确认本次原生提示对应独立的 `dot-fixed` 时才建议本人选择「是，且始终允许」。范围不明时用「仅本次允许」。备用方法是进入**设置 → 权限 → 高级 → 工具权限 → 此电脑 → 终端命令 → 添加**，选择「允许」，仅填上面的完整核验命令。保存后核对规则。撤销时从同一列表移除这一条。部分版本会自动截断参数，只保存程序名。因此绝不能对 `dot-bridge quick default` 选「始终允许」。不要放行通用的 `dot-bridge`、`dispatch`、`gh`、Python、shell 或所有命令，不修改现有拒绝或询问规则。路径含特殊字符、没有输出建议时保留逐次审核。参见 [Antigravity 权限说明](https://antigravity.google/docs/permissions/?app=antigravity)。
+3. **Dot 的云浏览器上传。** 第一次真的要上传时，核对任务、文件和完整域名。接受覆盖 GitHub 所有页面才由本人选「始终允许向 github.com 上传」。如出现「Always allow this tool?」再次核对域名并确认。不能只限某个私库或任务。不要允许所有网站。共享设备或不愿长期授权时选「允许一次」。安装阶段不为触发授权而试传。云端 GitHub 首次登录也需本人完成。
 
-- **GitHub**。若 `github_error` 非空，先区分网络限制、未安装、未登录和切换账号。复用可用的 gh 身份，不要从配置文件导出凭据。确需登录时启动 `gh auth login --hostname github.com --web`，让本人在官方页面完成授权，然后再次运行 `"$DB" doctor`。不要让用户向聊天发送密码、令牌、验证码或 Cookie。已有账号不匹配时说明冲突，保留原绑定。
-- **已有绑定**。`dot_status` 为 `configured` 时直接复用。用 `"$DB" destination` 取得地址，在当前客户端已登录的浏览器中核对这个个人对话。Antigravity 应使用内置浏览器里已有的 ChatGPT 登录，优先复用匹配的标签页。如需登录，交还给用户完成。不要在回复中输出完整的私人链接。
-- **首次绑定**。`dot_status` 为 `missing` 时，复用浏览器里已有的本人 Dot，或打开 [Dot 列表](https://chatgpt.com/dots)。如果只有一个可确认的本人 Dot，进入对话并读取地址栏。多个候选时让用户按名称选择。无浏览器工具时，向本人索取完整的个人 Dot 对话网址即可。不要猜 ID，不接受列表、普通聊天或分享页面。已有地址为 `invalid` 时，核对后再更换。
-- 把确认过的 `https://chatgpt.com/dots/…` 地址作为单行标准输入传给 `"$DB" configure`，使用安全的输入接口，避免命令插值。不要把地址写入项目、公开日志或 GitHub。两端共用绑定，只需做一次。
+### 4. 验收和第一次使用
 
-### 固定一个已有私库
-
-- 用户已选择本人名下的已有私库时，把首次绑定命令换成 `"$DB" configure --repo OWNER/NAME`，Dot 地址仍从标准输入读取。该命令同时核验账号、私有性、写权限和 Issues，确认后一次保存。失败不会覆盖原绑定。
-- 已有 Dot 绑定时查看 `setup.fixed_repo`。一致就直接复用，空缺或用户明确要求切换时运行 `"$DB" use-repo OWNER/NAME`。未选定就询问一次，可用 `repos` 列出候选。不要自动创建、复制、转移、删除仓库或调整仓库权限。
-- 固定后每次运行 `quick default '任务正文'` 都会读同一个真实仓库，不需要再次提供仓库名。用 `doctor` 验证 `setup.fixed_repo`，不发送测试工单。不要把字面量 default 当作仓库名去创建。
-
-### 4. 反重力可选的一次授权
-
-这一步适用于明确想减少后续确认的用户。安装器只输出建议的命令前缀，不修改客户端权限。先解释范围，得到用户授权后再用反重力自己的设置界面保存。用户已明确选择范围时无需重复询问。无法操作设置界面时，给出下面的本机路径和操作步骤，不要代改客户端配置文件。
-
-1. 进入**设置 → 权限 → 高级 → 工具权限 → 此电脑 → 终端命令 → 添加**。保持原有审核模式。选择「允许」，使用安装输出中的绝对路径和尾部的 ` quick`，例如 `/home/demo/.gemini/config/skills/dot/bin/dot-bridge quick`。只填前缀，不复制提示文字、任务正文或整条示例命令。保存后核对允许列表。有同一条规则就复用。安装目录包含空格或特殊符号且未输出建议时，保持手动审核。
-2. 该授权对反重力本机的所有对话生效，允许向本人已有、可写、开启 Issues 的私库建单并读取通知参数。单仓库模式建议把前缀限定为安装器给出的路径加 ` quick default`，只允许使用固定目标。更换绑定需要独立的 use-repo 命令。若已有获准的 quick 前缀，无需重复新增。禁止把允许范围扩大到整个程序、`dispatch`、`gh`、Python、shell 或所有命令。不删除现有拒绝或询问规则。若需要撤销，在同一列表移除对应的前缀。详见 [Antigravity 权限文档](https://antigravity.google/docs/permissions/?app=antigravity)。
-3. 在反重力内置浏览器核对自己的 Dot。若反重力询问是否允许打开 ChatGPT，只在用户授权后记住该站点。单独的云端上传授权一般要等 Dot 第一次实际提交文件时才会出现。安装时不要为了触发授权而建单、创建文件或上传。
-4. 第一次出现 Dot 的上传请求时，请核对任务、目标、文件及完整域名。仅在用户同意覆盖 GitHub 所有页面后，选择「始终允许向 github.com 上传」。若出现「Always allow this tool?」，再次核对按钮上的域名，确认后检查原卡片显示「始终允许」。这项授权覆盖该域名，不能限到特定私库或任务。不要选择「始终允许向所有网站上传」。只愿逐次同意或使用共享设备时选「允许一次」。宿主的身份验证、组织策略和其他权限要求始终有效。
-
-### 5. 验收
-
-1. 检查安装时的 `setup.ready`。安装命令已执行诊断，只有补装依赖或修改登录、绑定后才需再次运行 `"$DB" doctor`。确认 Skill 文件可读、命令可执行。用宿主的技能列表核验 `dot`。如当前会话尚未刷新，说明新开对话或重启客户端的方法。
-2. 简短报告安装目标、版本提交号、GitHub 用户名、Dot 是否已绑定、浏览器是否已确认可用，以及如何调用。没有验证浏览器时明确说明。第一次派单时，Dot 自己的云浏览器也可能要求本人登录 GitHub。
-3. 仅安装时不创建仓库、不写 Issue、不向 Dot 发送消息。只清理本次自己创建且已确认的临时副本。保留现有项目、历史任务及其他技能。不要创建后台更新器或定时任务。
+简短报告提交号、登录名、固定仓库、Dot 和浏览器核验结果、已完成和仍待确认的授权。没有证据时不要声称已授权。保留用户项目、其他技能和历史记录。提示在新对话选 `/dot`（Codex 用 `$dot`）直接写任务。若还没显示，重新打开客户端。每次直接使用固定私库，不重复配置或建库。

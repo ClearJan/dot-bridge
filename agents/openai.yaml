@@ -1,7 +1,7 @@
 interface:
   display_name: "Dot · 私库派单"
-  short_description: "选择已有或新建的 GitHub 私库，把任务交给自己的 Dot 并取回 PR"
-  default_prompt: "使用 $dot，帮我选择已有或新建的 GitHub 私库，把任务交给自己的 Dot。"
+  short_description: "复用同一个 GitHub 私库，把任务交给自己的 Dot 并取回 PR"
+  default_prompt: "使用 $dot，复用已固定的 GitHub 私库，把任务交给自己的 Dot。"
   brand_color: "#5145D9"
 policy:
   allow_implicit_invocation: false

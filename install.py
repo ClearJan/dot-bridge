@@ -18,16 +18,18 @@ TARGETS = {
     'antigravity': Path('.gemini/config/skills/dot'),
 }
 MANIFEST = Path('.dot-bridge-files.json')
-FILES = [
+FIXED = Path('bin/dot-fixed')
+PREVIOUS = [
     Path('SKILL.md'), Path('agents/openai.yaml'), Path('bin/dot-bridge'),
     *(Path('dotbridge', name + '.py') for name in
       ('__init__', 'cli', 'common', 'repos', 'review', 'tasks')),
 ]
-EXECUTABLES = {Path('bin/dot-bridge')}
-# Only the two previously shipped file sets may authorize removal during upgrades.
-LEGACY = FILES + [Path('web/index.html'), Path('dotbridge/server.py')]
+FILES = PREVIOUS + [FIXED]
+EXECUTABLES = {Path('bin/dot-bridge'), FIXED}
+# Match each shipped manifest exactly, including the release before dot-fixed.
+LEGACY = PREVIOUS + [Path('web/index.html'), Path('dotbridge/server.py')]
 LEGACY_FULL = LEGACY + [Path('install.py'), Path('github-login.command'), Path('dotbridge/onboarding.py')]
-KNOWN_MANIFESTS = [set(map(str, paths)) for paths in (FILES, LEGACY, LEGACY_FULL)]
+KNOWN_MANIFESTS = [set(map(str, paths)) for paths in (FILES, PREVIOUS, LEGACY, LEGACY_FULL)]
 
 
 @contextmanager
@@ -91,10 +93,17 @@ def _inspect(home, relative, hashes):
     saved = json.loads(manifest)
     if not isinstance(saved, dict) or saved.keys() not in KNOWN_MANIFESTS:
         return 'conflict', {}
+    if str(FIXED) not in saved:
+        with _directory(home, relative / FIXED.parent) as directory:
+            try:
+                os.stat(FIXED.name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                return 'conflict', {}
     current = saved == hashes
-    for path in LEGACY_FULL:
-        if str(path) not in saved:
-            continue
+    for name in saved:
+        path = Path(name)
         with _directory(home, relative / path.parent) as directory:
             mode = _verify(directory, path, saved)
         if path in EXECUTABLES and not mode & stat.S_IXUSR:
@@ -118,22 +127,27 @@ def status(home):
 
 
 def quick_prefix(installation):
-    """Suggest a literal UI prefix only. Host permissions are never written here."""
-    command = installation / 'bin/dot-bridge'
+    """Suggest only the dedicated executable. Host permissions are never written here."""
+    command = installation / FIXED
     if (not command.is_absolute() or '..' in command.parts
             or not re.fullmatch(r'[\w./-]+', str(command))):
         return None
-    return f'{command} quick'
+    return str(command)
 
 
-def _replace(directory, name, body, mode):
+def _replace(directory, name, body, mode, *, exclusive=False):
     tmp = '.dot-' + secrets.token_hex(12)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(body)
             os.fchmod(fd, mode)
-        os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+        if exclusive:
+            # A file appearing after preflight must never be overwritten.
+            os.link(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+            os.unlink(tmp, dir_fd=directory)
+        else:
+            os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
     except OSError:
         os.unlink(tmp, dir_fd=directory)
         raise
@@ -177,17 +191,47 @@ def install(home, target='both'):
                 with _directory(home, path / file.parent, create=True) as directory:
                     if str(file) in saved:
                         _verify(directory, file, saved)
-                    _replace(directory, file.name, body, 0o755 if file in EXECUTABLES else 0o644)
+                    _replace(directory, file.name, body, 0o755 if file in EXECUTABLES else 0o644,
+                             exclusive=file == FIXED and str(file) not in saved)
     except (OSError, ValueError, RuntimeError) as exc:
         raise SystemExit(f'无法安装 Skill，{exc}') from exc
     return [home / path for path in paths]
 
 
+def setup_target(command, repo, ensure):
+    """Bind once, keep existing identities, and never redirect a configured target on upgrade."""
+    result = subprocess.run([command, 'doctor'], cwd=Path.home(), stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True)
+    if result.returncode:
+        raise SystemExit('安装已完成，环境检查失败，请运行 doctor。')
+    info = json.loads(result.stdout)['setup']
+    if info['github_error'] or info['dot_status'] not in ('missing', 'configured'):
+        raise SystemExit(info['next_step'] or '请核对 GitHub 登录与现有 Dot 绑定。')
+    if info['dot_status'] == 'missing':
+        if sys.stdin.isatty():
+            raise SystemExit('已安装，请从标准输入传入个人 Dot 链接完成首次绑定。')
+        args = ['configure', '--ensure-repo'] if ensure else ['configure', '--repo', repo]
+        return subprocess.run([command, *args], cwd=Path.home()).returncode
+    if info['fixed_repo']:
+        if repo is not None and info['fixed_repo'].casefold() != repo.casefold():
+            raise SystemExit('已固定其他私库，保留原设置。明确切换时请单独使用 use-repo。')
+        command = command.with_name(FIXED.name)
+        args = []
+    else:
+        args = ['ensure-repo'] if ensure else ['use-repo', repo]
+    return subprocess.run([command, *args], cwd=Path.home(), stdin=subprocess.DEVNULL).returncode
+
+
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='安装或更新 Dot Bridge Skill')
+    parser = argparse.ArgumentParser(description='安装或更新 Dot Bridge Skill', allow_abbrev=False)
     parser.add_argument('--target', choices=[*TARGETS, 'both'], default='both')
     parser.add_argument('--setup', action='store_true', help='安装后用已安装的命令检查 GitHub 身份和 Dot 绑定，输出 JSON')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--repo', metavar='OWNER/NAME', help='安装后固定已有私库，首次从标准输入绑定 Dot')
+    selection.add_argument('--ensure-repo', action='store_true', help='复用固定或专用私库，确认没有私库时才创建')
     args = parser.parse_args()
+    if (args.repo is not None or args.ensure_repo) and not args.setup:
+        parser.error('固定或自动创建私库须与 --setup 一起使用。')
     if os.name != 'posix' or sys.version_info < (3, 9):
         sys.exit('需要 macOS 或 Linux，以及 Python 3.9 或更高版本。')
     destinations = install(Path.home(), args.target)
@@ -197,10 +241,12 @@ if __name__ == '__main__':
         if args.target in ('both', 'antigravity'):
             prefix = quick_prefix(Path.home() / TARGETS['antigravity'])
             if prefix:
-                print('反重力可选终端命令前缀（仅供本人确认，未修改权限）', prefix, file=sys.stderr)
+                print('反重力专用授权核验命令（未修改权限）', prefix, file=sys.stderr)
             else:
                 print('安装路径需要转义，请保留逐次确认。', file=sys.stderr)
         # Both clients share one account and profile. Check it only once.
+        if args.repo is not None or args.ensure_repo:
+            sys.exit(setup_target(destinations[0] / 'bin/dot-bridge', args.repo, args.ensure_repo))
         result = subprocess.run([destinations[0] / 'bin/dot-bridge', 'doctor'],
                                 cwd=Path.home(), stdin=subprocess.DEVNULL)
         sys.exit(result.returncode)
