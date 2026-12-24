@@ -11,3 +11,20 @@ tasks/
 *.log
 *.zip
 *.bundle
+
+# Private local configuration and credentials
+dot_url.txt
+.gh/
+.gemini/
+.netrc
+*.pem
+*.key
+
+# Local verification exports
+usage.json
+pr.json
+pr-*.json
+comments.json
+comments-*.json
+实测记录.md
+实验记录.md
