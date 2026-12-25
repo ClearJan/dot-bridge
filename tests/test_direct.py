@@ -62,6 +62,12 @@ case "$*" in
   "api --hostname github.com --method GET repos/demo/private/git/ref/heads/main" | \
   "api --hostname github.com --method GET repos/demo/elsewhere/git/ref/heads/main")
     echo '{"object":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' ;;
+  "api --hostname github.com --method GET repos/demo/private/issues?"*)
+    echo list >> "$HOME/lists"
+    if [ -n "$ISSUES" ]; then cat "$HOME/$ISSUES"; else echo '[]'; fi ;;
+  "api --hostname github.com --method POST graphql --input -")
+    cat > /dev/null
+    if [ -n "$GRAPHQL" ]; then cat "$HOME/$GRAPHQL"; else echo 'offline' >&2; exit 1; fi ;;
   "api --hostname github.com --method GET repos/"*)
     cat "$HOME/$6.json" || { echo "$*" >> "$HOME/unexpected"; exit 1; } ;;
   "api --hostname github.com --method POST repos/demo/private/issues --input -")
@@ -291,7 +297,7 @@ class DirectDispatch(TemporaryBridge):
         gh.write_text(gh.read_text().replace('echo \'{"number":42,"user":{"login":"demo"}}\'', 'exit 1'))
         args = ('dispatch', '--repo', REPO)
         self.assertIn('未确认', self.invoke(*args, stdin=PROMPT, success=False))
-        self.assertIn('状态未知', self.invoke(*args, stdin=PROMPT, success=False))
+        self.assertIn('reconcile', self.invoke(*args, stdin=PROMPT, success=False))
         self.assertEqual(len(self.posts.read_text().splitlines()), 1)
 
     def test_private_dot_url_never_forwarded_as_user_input(self):
@@ -315,8 +321,11 @@ class DirectDispatch(TemporaryBridge):
 
         retry = self.invoke('dispatch', '--repo', REPO, '--prompt', prompt)
         self.assertEqual(retry, self.invoke('quick', REPO, prompt))
-        self.assertEqual(retry, dict(id=first['id'], repo=REPO, issue_url=first['issue_url'],
-                                     action='check_existing', replay=True))
+        self.assertEqual({k: retry[k] for k in ('id', 'repo', 'issue_url', 'action', 'replay')},
+                         dict(id=first['id'], repo=REPO, issue_url=first['issue_url'],
+                              action='check_existing', replay=True))
+        self.assertNotIn('dot_url', retry)
+        self.assertNotIn('handoff', retry)
         issue, = [json.loads(line) for line in self.posts.read_text().splitlines()]
         self.assertIn('\n'.join('    ' + line for line in prompt.splitlines()), issue['body'])
         for name in ('expanded', 'redirected'):
@@ -354,8 +363,11 @@ class DirectDispatch(TemporaryBridge):
         self.assertEqual(first['dot_url'], DOT_URL)
         self.assertEqual(first['action'], 'notify_once')
         retry = self.invoke('quick', REPO, PROMPT)
-        self.assertEqual(retry, dict(id=first['id'], repo=REPO, issue_url=first['issue_url'],
-                                     action='check_existing', replay=True))
+        self.assertEqual({k: retry[k] for k in ('id', 'repo', 'issue_url', 'action', 'replay')},
+                         dict(id=first['id'], repo=REPO, issue_url=first['issue_url'],
+                              action='check_existing', replay=True))
+        self.assertNotIn('dot_url', retry)
+        self.assertNotIn('handoff', retry)
         self.assertEqual(len(self.posts.read_text().splitlines()), 1)
 
     def test_configure_repo_binds_stdin_url_and_default_dispatch_together(self):

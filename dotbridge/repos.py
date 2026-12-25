@@ -38,6 +38,9 @@ _TOKEN = re.compile(
     rb"""(?:["'][^"'\r\n$<]{6,}["']|[A-Za-z0-9._=/-]{6,}[ \t]*(?:$|[,}#])))"""
 )
 _MAX_FILE = 100 * 1024 * 1024
+SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,38}")
+_GITHUB_ORIGIN = re.compile(
+    r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+)/[\w.-]+?(?:\.git)?/?", re.I)
 
 
 def list_repos() -> list[dict]:
@@ -195,6 +198,138 @@ def _publish(staging: Path, repo: str, branch: str, new: bool) -> tuple[str, str
     if _head(repo, base, fresh=True) != sha:
         raise BridgeError(f"远端分支 {base} 与快照不一致，任务未派发。")
     return base, sha
+
+
+def project_branch(slug: str) -> str:
+    if not isinstance(slug, str) or not SLUG.fullmatch(slug):
+        raise BridgeError("项目名只能使用小写字母、数字和连字符，最长 39 个字符。")
+    return "projects/" + slug
+
+
+def _foreign_origin(root: Path, login: str) -> bool:
+    """True when the folder's origin is not a GitHub repository owned by this login.
+
+    Git discovers an enclosing repository, so a subfolder of an organisation's
+    checkout is detected too.
+    """
+    origins = _git(root, "config", "--no-includes", "--get-all",
+                   "remote.origin.url", check=False).splitlines()
+    for origin in filter(None, (o.strip() for o in origins)):
+        match = _GITHUB_ORIGIN.fullmatch(origin)
+        if not match or match.group(1).casefold() != login.casefold():
+            return True
+    return False
+
+
+def _entries(text: str, *, tree: bool) -> dict:
+    """Parse `ls-files -sz` or `ls-tree -rz` into {path: 'mode sha'} for regular blobs."""
+    found = {}
+    for line in text.split("\0"):
+        if not line:
+            continue
+        meta, path = line.split("\t", 1)
+        parts = meta.split()
+        if tree:
+            mode, kind, sha = parts
+            if kind != "blob":
+                continue
+        else:
+            mode, sha = parts[0], parts[1]
+        if mode in ("100644", "100755"):
+            found[path] = f"{mode} {sha}"
+    return found
+
+
+def merge_overlay(local: dict, base: dict, remote: dict) -> tuple[list, list]:
+    """Three-way per-file decision. `base` is the local manifest at the previous sync.
+
+    A file the user did not touch since the last sync keeps the remote version, so a
+    merged Dot PR is never reverted. A file only the user changed is uploaded. A file
+    both sides changed differently is a conflict. Nothing is ever deleted.
+    """
+    take, conflicts = [], []
+    for path, value in sorted(local.items()):
+        before, now = base.get(path), remote.get(path)
+        if value == before or value == now:
+            continue
+        if now == before:
+            take.append(path)
+        else:
+            conflicts.append(path)
+    return take, conflicts
+
+
+def prepare_project(repo: str, slug: str, *, login: str, folder: str | None = None,
+                    expected_digest: str | None = None, base_files: dict | None = None,
+                    overwrite_remote: bool = False, allow_foreign_origin: bool = False) -> dict:
+    """Use one orphan branch per project inside the fixed private repository."""
+    repo = validate_repo(repo)
+    branch = project_branch(slug)
+    info = private_repo(repo)
+    if info.get("archived") or info.get("disabled") or not (info.get("permissions") or {}).get("push"):
+        raise BridgeError("请选择有写权限且未归档的私有仓库。")
+    default = info.get("default_branch") or "main"
+    meta = {"repo": repo, "base": branch, "default_branch": default, "created": False,
+            "project": slug}
+    url = f"https://github.com/{repo}.git"
+    with TemporaryDirectory(prefix="dot-project-") as tmp:
+        staging = Path(tmp)
+        _git(staging, "init", "--quiet", "--template=")
+        listed = _git(staging, "ls-remote", "--heads", url, "refs/heads/" + branch, timeout=120)
+        tip = listed.split()[0] if listed else None
+        if tip and not re.fullmatch(r"[0-9a-f]{40}", tip):
+            raise BridgeError("GitHub 未返回可验证的项目分支。")
+        if folder is None:
+            if not tip:
+                raise BridgeError(f"项目 {slug} 还没有同步过，请先预览并同步本机文件夹。")
+            return dict(meta, sha=_head(repo, branch), project_files=None)
+        source = _folder(folder)
+        if _foreign_origin(source, login) and not allow_foreign_origin:
+            raise BridgeError("这个文件夹的 origin 不属于本人 GitHub 账号（可能是组织或他人的代码）。"
+                              "确认允许复制到个人私库后，再加 --allow-foreign-origin。尚未上传任何文件。")
+        snapshot = _scan(source, staging, copy=True)
+        if expected_digest is not None and snapshot["digest"] != expected_digest:
+            raise BridgeError("预览后项目文件已变化，请重新预览再同步。尚未上传文件。")
+        if not snapshot["count"]:
+            raise BridgeError("没有可同步的文件，请核对预览清单。")
+
+        def git(*args, **kwargs):
+            return _git(staging, *args, **kwargs)
+
+        git("add", "--force", "--all", "--", ".")
+        listing = git("ls-files", "-sz", strip=False)
+        local = _entries(listing, tree=False)
+        parent, overwritten = [], []
+        if tip:
+            git("fetch", "--no-tags", "--depth=1", url, "refs/heads/" + branch, timeout=300)
+            if git("rev-parse", "--verify", "FETCH_HEAD^{commit}") != tip:
+                raise BridgeError("项目分支在读取时发生变化，请稍后重试。")
+            remote = _entries(git("ls-tree", "-r", "-z", tip, strip=False), tree=True)
+            take, conflicts = merge_overlay(local, base_files or {}, remote)
+            if conflicts and not overwrite_remote:
+                shown = "、".join(conflicts[:20]) + (" 等" if len(conflicts) > 20 else "")
+                raise BridgeError(f"这些文件在本机和 GitHub 项目分支上都被改过：{shown}。尚未上传。"
+                                  "请先取回 Dot 的修改并在本机合并，重新预览后加 --overwrite-remote 上传合并结果；"
+                                  "或者确认直接用本机版本覆盖。两种情况都需要 --overwrite-remote。")
+            if overwrite_remote:
+                take, overwritten = sorted(take + conflicts), conflicts
+            rows = [f"{local[p]} 0\t{p}" for p in take]
+            git("read-tree", tip)
+            if rows:
+                git("update-index", "-z", "--index-info", input="\0".join(rows) + "\0")
+            parent = ["-p", tip]
+        tree = git("write-tree")
+        if tip and tree == git("rev-parse", tip + "^{tree}"):
+            return dict(meta, sha=tip, project_files=local, overwritten=overwritten)
+        sha = git("-c", "user.name=Dot Bridge", "-c", "user.email=dot-bridge@example.invalid",
+                  "commit-tree", tree, *parent, "-m", f"Sync project {slug}")
+        private_repo(repo)
+        # Never force: a concurrent change to the project branch rejects this push.
+        git("-c", "http.followRedirects=false", "push", "--no-follow-tags",
+            url, f"{sha}:refs/heads/{branch}", timeout=300)
+        if _head(repo, branch, fresh=True) != sha:
+            raise BridgeError(f"远端项目分支 {branch} 与快照不一致，任务未派发。")
+        return dict(meta, sha=sha, project_files=local, overwritten=overwritten)
 
 
 def prepare(repo: str, *, create: bool = False, folder: str | None = None,

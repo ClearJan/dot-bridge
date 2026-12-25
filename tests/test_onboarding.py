@@ -7,6 +7,10 @@ import tempfile
 from unittest import TestCase
 from unittest.mock import patch
 
+import os
+import subprocess
+import shutil as real_shutil
+
 from dotbridge import cli, tasks
 from dotbridge.common import BridgeError
 
@@ -157,3 +161,50 @@ class Setup(TestCase):
                                 'https://secret@github.com/Example/test.git', 'Example']
         self.assertEqual(self.doctor()['repo'], 'Example/test')
         self.assertEqual(self.doctor()['repo'], '')
+
+
+    def test_sandbox_denial_is_not_reported_as_a_login_problem(self):
+        self.run.side_effect = BridgeError(
+            'failed to read configuration: open /Users/x/.config/gh/config.yml: operation not permitted')
+        message = self.doctor()['setup']['github_error']
+        self.assertIn('沙箱', message)
+        self.assertNotIn('gh auth login', message)
+        self.assertEqual(self.run.call_count, 1)
+
+
+class Diagnostics(TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+
+    def install(self, client, manifest):
+        root = self.home / cli.INSTALLS[client]
+        root.mkdir(parents=True)
+        (root / cli.MANIFEST).write_text(json.dumps(manifest))
+        return root
+
+    def test_install_check_compares_both_clients(self):
+        mine = self.install('antigravity', {'SKILL.md': 'a'})
+        with patch.object(Path, 'home', return_value=self.home), patch.object(cli, 'INSTALL_ROOT', mine):
+            self.assertEqual(cli.install_check()['peer_status'], 'missing')
+            self.install('codex', {'SKILL.md': 'a'})
+            self.assertEqual(cli.install_check(), dict(client='antigravity', peer='codex', peer_status='same'))
+            (self.home / cli.INSTALLS['codex'] / cli.MANIFEST).write_text('{"SKILL.md": "b"}')
+            self.assertEqual(cli.install_check()['peer_status'], 'mismatch')
+        with patch.object(cli, 'INSTALL_ROOT', self.home / 'checkout'):
+            self.assertEqual(cli.install_check()['peer_status'], 'not_applicable')
+
+    def test_proxy_hint_only_when_proxy_lives_in_global_git_config(self):
+        git = real_shutil.which('git')
+        if not git:
+            self.skipTest('git needed')
+        env = dict(HOME=str(self.home), PATH=os.environ.get('PATH', ''), GIT_CONFIG_NOSYSTEM='1')
+        with patch.dict(os.environ, env, clear=True), patch.object(cli, 'git_path', return_value=git):
+            self.assertEqual(cli.proxy_check(), '')
+            (self.home / '.gitconfig').write_text('[http]\n\tproxy = http://127.0.0.1:7890\n')
+            self.assertIn('HTTPS_PROXY', cli.proxy_check())
+            with patch.dict(os.environ, HTTPS_PROXY='http://127.0.0.1:7890'):
+                self.assertEqual(cli.proxy_check(), '')
+        with patch.object(cli, 'git_path', return_value=None):
+            self.assertEqual(cli.proxy_check(), '')

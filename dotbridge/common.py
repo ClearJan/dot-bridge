@@ -12,6 +12,12 @@ class BridgeError(RuntimeError):
     pass
 
 
+_NETWORK = re.compile(r"(?i)could not resolve host|failed to connect|couldn't connect|connection timed out|"
+                      r"operation timed out|proxy")
+PROXY_HINT = ('（连接 GitHub 失败。Dot Bridge 不读取 ~/.gitconfig 里的代理设置；'
+              '如果平时靠它联网，请改用 HTTPS_PROXY 环境变量。）')
+
+
 def clean_error(value: str) -> str:
     value = re.sub(r'(?i)https?://[^\s/]+@', 'https://***@', value)
     value = re.sub(r'(?i)(?:gh[pousr]_|github_pat_)[\w-]+', '[redacted]', value)
@@ -41,7 +47,10 @@ def run(argv: list[str], cwd=None, *, input=None, env=None, timeout=120,
     except subprocess.TimeoutExpired as exc:
         raise BridgeError('操作超时。写入可能已经成功，请在 GitHub 核实后再试。') from exc
     if p.returncode and check:
-        raise BridgeError(clean_error(p.stderr) or f'{Path(argv[0]).name} 失败，退出码 {p.returncode}。')
+        message = clean_error(p.stderr) or f'{Path(argv[0]).name} 失败，退出码 {p.returncode}。'
+        if Path(argv[0]).name == 'git' and _NETWORK.search(p.stderr or ''):
+            message += PROXY_HINT
+        raise BridgeError(message)
     return p.stdout.strip() if strip else p.stdout
 
 

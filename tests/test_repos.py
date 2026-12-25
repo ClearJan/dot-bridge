@@ -223,6 +223,132 @@ class Snapshots(unittest.TestCase):
             self.assertEqual(api.call_count, 2)
             self.assertEqual(api.call_args_list[0], api.call_args_list[1])
 
+    # ----- one orphan branch per project -------------------------------------------------
+
+    def remote_edit(self, branch, name, content):
+        tmp = self.work / ('edit-' + str(len(list(self.work.iterdir()))))
+        git(self.work, 'clone', '-q', '-b', branch, str(self.server), str(tmp))
+        (tmp / name).write_text(content)
+        git(tmp, 'add', '.')
+        git(tmp, 'commit', '-qm', 'dot change')
+        git(tmp, 'push', '-q', 'origin', branch)
+        return git(tmp, 'rev-parse', 'HEAD')
+
+    def sync(self, base=None, **options):
+        digest = repos.preview(str(self.source))['digest']
+        return repos.prepare_project(NAME, 'web', login='Alice', folder=str(self.source),
+                                     expected_digest=digest, base_files=base, **options)
+
+    def test_project_branch_is_orphan_and_isolated_from_default(self):
+        initial = self.seed()
+        (self.source / 'app.py').write_text('v1')
+        first = self.sync()
+        self.assertEqual(first['base'], 'projects/web')
+        self.assertEqual(first['project'], 'web')
+        self.assertEqual(git(self.server, 'rev-parse', 'projects/web'), first['sha'])
+        self.assertEqual(git(self.server, 'rev-list', '--count', first['sha']), '1')
+        self.assertEqual(git(self.server, 'ls-tree', '-r', '--name-only', first['sha']), 'app.py')
+        self.assertEqual(git(self.server, 'rev-parse', 'trunk'), initial)
+        self.assertEqual(set(first['project_files']), {'app.py'})
+        # Unchanged source reuses the branch without a push.
+        pushes = len(self.pushed)
+        self.assertEqual(self.sync(first['project_files'])['sha'], first['sha'])
+        self.assertEqual(len(self.pushed), pushes)
+        # Dispatch without a folder uses the existing branch.
+        remote = repos.prepare_project(NAME, 'web', login='Alice')
+        self.assertEqual((remote['base'], remote['sha'], remote['project_files']),
+                         ('projects/web', first['sha'], None))
+
+    def test_resync_keeps_merged_dot_changes_and_uploads_only_local_edits(self):
+        (self.source / 'app.py').write_text('v1')
+        (self.source / 'notes.txt').write_text('n1')
+        first = self.sync()
+        dot = self.remote_edit('projects/web', 'app.py', 'dot fixed')
+        (self.source / 'notes.txt').write_text('n2')
+        (self.source / 'new.txt').write_text('new')
+        second = self.sync(first['project_files'])
+        self.assertEqual(git(self.server, 'rev-parse', second['sha'] + '^'), dot)
+        self.assertEqual(git(self.server, 'show', second['sha'] + ':app.py'), 'dot fixed')
+        self.assertEqual(git(self.server, 'show', second['sha'] + ':notes.txt'), 'n2')
+        self.assertEqual(git(self.server, 'show', second['sha'] + ':new.txt'), 'new')
+        # The next sync still keeps Dot's version while the local copy is untouched.
+        third = self.sync(second['project_files'])
+        self.assertEqual(third['sha'], second['sha'])
+
+    def test_both_sides_changed_is_a_conflict_unless_overwritten(self):
+        (self.source / 'app.py').write_text('v1')
+        first = self.sync()
+        self.remote_edit('projects/web', 'app.py', 'dot fixed')
+        (self.source / 'app.py').write_text('local edit')
+        pushes = len(self.pushed)
+        with self.assertRaisesRegex(BridgeError, 'app.py'):
+            self.sync(first['project_files'])
+        self.assertEqual(len(self.pushed), pushes)
+        forced = self.sync(first['project_files'], overwrite_remote=True)
+        self.assertEqual(forced['overwritten'], ['app.py'])
+        self.assertEqual(git(self.server, 'show', forced['sha'] + ':app.py'), 'local edit')
+
+    def test_unknown_history_treats_differences_as_conflicts(self):
+        (self.source / 'app.py').write_text('v1')
+        self.sync()
+        (self.source / 'app.py').write_text('other machine')
+        with self.assertRaises(BridgeError):
+            self.sync(None)
+
+    def test_foreign_origin_and_missing_branch_are_refused(self):
+        git(self.source, 'init', '-q')
+        git(self.source, 'remote', 'add', 'origin', 'https://github.com/SomeCompany/app.git')
+        (self.source / 'app.py').write_text('v1')
+        with self.assertRaisesRegex(BridgeError, 'allow-foreign-origin'):
+            self.sync()
+        self.assertFalse(self.pushed)
+        self.assertEqual(self.sync(allow_foreign_origin=True)['base'], 'projects/web')
+        with self.assertRaisesRegex(BridgeError, '还没有同步'):
+            repos.prepare_project(NAME, 'empty', login='Alice')
+        for bad in ('Web', '-x', 'a/b', '', 'x' * 40):
+            with self.assertRaises(BridgeError):
+                repos.project_branch(bad)
+
+
+    def test_subfolder_of_foreign_checkout_is_detected(self):
+        git(self.source, 'init', '-q')
+        git(self.source, 'remote', 'add', 'origin', 'git@github.com:SomeCompany/app.git')
+        sub = self.source / 'packages/web'
+        sub.mkdir(parents=True)
+        (sub / 'index.js').write_text('ok')
+        digest = repos.preview(str(sub))['digest']
+        with self.assertRaisesRegex(BridgeError, 'allow-foreign-origin'):
+            repos.prepare_project(NAME, 'web', login='Alice', folder=str(sub), expected_digest=digest)
+        self.assertFalse(self.pushed)
+        own = self.work / 'own'
+        own.mkdir()
+        git(own, 'init', '-q')
+        git(own, 'remote', 'add', 'origin', 'https://github.com/alice/own.git')
+        (own / 'a.txt').write_text('mine')
+        digest = repos.preview(str(own))['digest']
+        self.assertEqual(repos.prepare_project(NAME, 'own', login='Alice', folder=str(own),
+                                               expected_digest=digest)['base'], 'projects/own')
+
+    def test_local_merge_after_conflict_is_uploaded_with_overwrite_then_settles(self):
+        (self.source / 'app.py').write_text('v1')
+        first = self.sync()
+        self.remote_edit('projects/web', 'app.py', 'dot fixed')
+        (self.source / 'app.py').write_text('local edit')
+        with self.assertRaisesRegex(BridgeError, 'overwrite-remote'):
+            self.sync(first['project_files'])
+        (self.source / 'app.py').write_text('dot fixed + local edit')  # merged by hand
+        with self.assertRaises(BridgeError):
+            self.sync(first['project_files'])
+        merged = self.sync(first['project_files'], overwrite_remote=True)
+        self.assertEqual(git(self.server, 'show', merged['sha'] + ':app.py'), 'dot fixed + local edit')
+        self.assertEqual(self.sync(merged['project_files'])['sha'], merged['sha'])
+
+    def test_merge_overlay_rules(self):
+        base = {'same': 'A', 'local': 'A', 'remote': 'A', 'both': 'A', 'equal': 'A'}
+        local = {'same': 'A', 'local': 'B', 'remote': 'A', 'both': 'B', 'equal': 'C', 'added': 'N'}
+        remote = {'same': 'A', 'local': 'A', 'remote': 'R', 'both': 'R', 'equal': 'C'}
+        self.assertEqual(repos.merge_overlay(local, base, remote), (['added', 'local'], ['both']))
+
 
 if __name__ == '__main__':
     unittest.main()

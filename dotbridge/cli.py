@@ -3,12 +3,54 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 from . import repos, review, tasks
 from .common import BridgeError
+
+INSTALL_ROOT = Path(__file__).resolve().parents[1]
+INSTALLS = {'codex': Path('.agents/skills/dot'), 'antigravity': Path('.gemini/config/skills/dot')}
+MANIFEST = '.dot-bridge-files.json'
+
+
+def install_check():
+    """Compare this copy's manifest with the other client's copy. Read-only."""
+    home = Path.home()
+    me = next((name for name, rel in INSTALLS.items() if (home / rel).resolve() == INSTALL_ROOT), None)
+    if me is None or not (INSTALL_ROOT / MANIFEST).is_file():
+        return dict(client=me or 'source', peer=None, peer_status='not_applicable')
+    peer = next(name for name in INSTALLS if name != me)
+    try:
+        mine = json.loads((INSTALL_ROOT / MANIFEST).read_text())
+        other = json.loads((home / INSTALLS[peer] / MANIFEST).read_text())
+    except FileNotFoundError:
+        return dict(client=me, peer=peer, peer_status='missing')
+    except (OSError, ValueError):
+        return dict(client=me, peer=peer, peer_status='unknown')
+    return dict(client=me, peer=peer, peer_status='same' if mine == other else 'mismatch')
+
+
+def proxy_check():
+    """Git here ignores ~/.gitconfig. Warn when a proxy lives only there. Read-only."""
+    if any(os.environ.get(k) for k in ('HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy')):
+        return ''
+    git = git_path()
+    if not git:
+        return ''
+    try:
+        value = subprocess.run([git, 'config', '--global', '--get-urlmatch', 'http.proxy',
+                                'https://github.com'], capture_output=True, text=True, timeout=5,
+                               stdin=subprocess.DEVNULL).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    if not value:
+        return ''
+    return ('~/.gitconfig 里设置了 Git 代理，但 Dot Bridge 为安全不读取全局 Git 配置。'
+            '如果同步或取回代码时连不上 GitHub，请在终端设置 HTTPS_PROXY 环境变量。')
 
 
 def git_path():
@@ -52,8 +94,13 @@ def doctor():
         except OSError:
             error = '无法读取本机配置，请检查 DOT_BRIDGE_HOME 的访问权限后重试。'
     bound = status == 'configured'
+    installs = install_check()
+    hints = [h for h in (proxy_check(),) if h]
+    if installs['peer_status'] == 'mismatch':
+        hints.append(f"{installs['peer']} 的 Dot 技能版本与当前不同，请在源码目录运行 python3 install.py --target both 统一版本。")
     setup = dict(git=bool(git), gh=bool(gh), github_error=error, dot_configured=bound,
-                 dot_status=status, fixed_repo=target, ready=bound, next_step=error or next_step)
+                 dot_status=status, fixed_repo=target, ready=bound, next_step=error or next_step,
+                 install=installs, hints=hints)
     return dict(login=login, repo=repo, git=git, gh=gh, python=sys.version.split()[0],
                 dot_configured=bound, setup=setup)
 
@@ -92,6 +139,10 @@ def execute(args):
         return tasks.send(repo=args.repo, prompt=args.prompt, direct=True, owner_only=True)
     if cmd == 'resume':
         return tasks.resume(args.id)
+    if cmd == 'reconcile':
+        return tasks.reconcile(args.id, clear_absent=args.clear_absent)
+    if cmd == 'projects':
+        return tasks.projects()
     if cmd in ('dispatch', 'send'):
         repo = args.repo
         if not repo and args.new:
@@ -101,10 +152,18 @@ def execute(args):
         prompt = args.prompt if args.prompt is not None else sys.stdin.read()
         return tasks.send(repo=repo, direct=cmd == 'dispatch', create=args.new, folder=args.folder,
                           include_changes=bool(args.folder), digest=args.digest, title=args.title,
-                          prompt=prompt, request_id=args.request_id)
+                          prompt=prompt, request_id=args.request_id, project=args.project,
+                          overwrite_remote=args.overwrite_remote,
+                          allow_foreign_origin=args.allow_foreign_origin,
+                          fresh=getattr(args, 'fresh', False))
     if cmd == 'list':
-        return [{k: t.get(k) for k in ('id', 'repo', 'issue', 'title', 'state', 'created_at', 'issue_url', 'pr_url')}
+        refreshed = tasks.refresh_all() if args.refresh else None
+        rows = [{k: t.get(k) for k in ('id', 'repo', 'project', 'issue', 'title', 'state', 'created_at',
+                                       'checked_at', 'issue_url', 'pr_url')}
                 for t in tasks.history()]
+        if refreshed is None:
+            return rows
+        return dict(refreshed=refreshed, note='只刷新了进度；基准和差异请用 status 任务ID 核对。', tasks=rows)
     if cmd == 'status':
         return tasks.refresh(args.id)
     if cmd == 'diff':
@@ -148,7 +207,20 @@ def parser():
         send.add_argument('--title', default='')
         send.add_argument('--prompt')
         send.add_argument('--request-id')
-    sub.add_parser('list', help='当前账号的本机任务记录')
+        send.add_argument('--project', metavar='NAME', help='使用固定私库里的 projects/NAME 分支')
+        send.add_argument('--overwrite-remote', action='store_true',
+                          help='同步项目时，用本机版本覆盖两边都改过的文件')
+        send.add_argument('--allow-foreign-origin', action='store_true',
+                          help='允许同步 origin 不属于本人的文件夹')
+        if cmd == 'dispatch':
+            send.add_argument('--fresh', action='store_true', help='明确另开一单，即使同样的任务仍在进行')
+    lister = sub.add_parser('list', help='当前账号的本机任务记录')
+    lister.add_argument('--refresh', action='store_true', help='用一次 GitHub 查询刷新未结束任务的进度')
+    sub.add_parser('projects', help='列出本机记录的项目与对应分支')
+    recon = sub.add_parser('reconcile', help='核对写入结果不明的工单，不会建单')
+    recon.add_argument('id')
+    recon.add_argument('--clear-absent', action='store_true',
+                       help='确认 GitHub 上没有该单后清除标记（需等待 10 分钟）')
     for cmd in ['resume', 'status', 'diff', 'handoff', 'checkout']:
         s = sub.add_parser(cmd)
         s.add_argument('id')

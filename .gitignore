@@ -8,6 +8,8 @@ __pycache__/
 .dot-bridge-files.json
 profile.json
 tasks/
+projects/
+*.absent
 *.log
 *.zip
 *.bundle

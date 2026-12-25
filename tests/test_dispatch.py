@@ -1,26 +1,32 @@
 """Offline tests of single-shot dispatch, replay and CLI handoff."""
 import io
+import json
 from pathlib import Path
 import tempfile
 from unittest import TestCase
 from unittest.mock import patch
 
-from dotbridge import cli, tasks
+from dotbridge import cli, review, tasks
 from dotbridge.common import BridgeError
 
 
-class Handoff(TestCase):
+class Fixture(TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         self.root=root
         self.created=[]
+        self.listed=[]
+        self.list_paths=[]
         self.info={'full_name':'User/private','private':True,'has_issues':True}
         def api(path,method='GET',data=None):
             if path=='repos/User/private/issues' and method=='POST':
                 self.created.append(data)
                 return {'number':42,'user':{'login':'User'}}
+            if path.startswith('repos/User/private/issues?creator=User&state=all&since=') and method=='GET':
+                self.list_paths.append(path)
+                return list(self.listed)
             raise AssertionError(path)
         self.api=api
         settings = patch.multiple(tasks, DATA=root, PROFILE=root/'profile.json',
@@ -33,7 +39,13 @@ class Handoff(TestCase):
         self.addCleanup(stub.stop)
         self.req=dict(repo='User/private',prompt='Add two unit tests',request_id='f' * 12)
         self.cfg=tasks.configure('https://chatgpt.com/dots/this~test')
+        # Never reach the real network when deduplication asks for live state.
+        live=patch.object(tasks.review,'status',side_effect=BridgeError('offline'))
+        self.live=live.start()
+        self.addCleanup(live.stop)
 
+
+class Handoff(Fixture):
     def test_delivery_is_on_demand_no_prompt_or_password_in_profile(self):
         first=tasks.send(**self.req)
         self.assertEqual(first['state'],'queued')
@@ -154,3 +166,317 @@ class Handoff(TestCase):
         self.assertEqual(first['id'], second['id'])
         self.assertTrue(second['replay'])
         self.assertEqual(len(self.created), 1)
+
+
+class Recovery(Fixture):
+    """Deduplication chain, uncertain writes and reconcile."""
+
+    def plain(self, **extra):
+        return tasks.send(repo='User/private', prompt='Fix the failing tests', direct=True, **extra)
+
+    def lose_post(self, created=True):
+        def lost(path, method='GET', data=None):
+            if method == 'POST':
+                if created:
+                    self.created.append(data)
+                raise BridgeError('timeout')
+            return self.api(path, method, data)
+        with patch.object(tasks, 'api', lost), self.assertRaisesRegex(BridgeError, 'reconcile'):
+            self.plain()
+        pending, = self.root.glob('*.pending')
+        return pending
+
+    def issue(self, number=42):
+        data = self.created[0]
+        return dict(number=number, title=data['title'], body=data['body'], user={'login': 'User'},
+                    html_url=f'https://github.com/User/private/issues/{number}')
+
+    def test_same_text_is_deduplicated_while_active_and_reopened_after_finish(self):
+        first = self.plain()
+        self.assertEqual(first['action'], 'notify_once')
+        again = self.plain()  # Live state unknown: never create a second ticket.
+        self.assertEqual((again['action'], again['id']), ('check_existing', first['id']))
+        self.live.side_effect = None
+        self.live.return_value = dict(state='open', blocked_by=None)
+        self.assertEqual(self.plain()['action'], 'check_existing')
+        self.live.return_value = dict(state='merged', blocked_by=None)
+        second = self.plain()
+        self.assertEqual(second['action'], 'notify_once')
+        self.assertNotEqual(second['id'], first['id'])
+        self.assertEqual(len(self.created), 2)
+        # The chain is deterministic: the next number depends only on the request.
+        self.assertEqual(second['id'], tasks.fingerprint(
+            tasks.get_task(first['id'])['request_hash'], first['id'])[:12])
+        self.live.side_effect = lambda t: dict(
+            state='merged' if t['id'] == first['id'] else 'open', blocked_by=None)
+        self.assertEqual(self.plain()['id'], second['id'])
+        fresh = self.plain(fresh=True)
+        self.assertEqual(fresh['action'], 'notify_once')
+        self.assertNotIn(fresh['id'], (first['id'], second['id']))
+        self.assertEqual(len(self.created), 3)
+
+    def test_fresh_and_project_options_are_validated(self):
+        for extra in (dict(fresh=True, request_id='a' * 12), dict(overwrite_remote=True),
+                      dict(allow_foreign_origin=True), dict(project='Bad Name')):
+            with self.subTest(extra=extra), self.assertRaises(BridgeError):
+                self.plain(**extra)
+        with self.assertRaises(BridgeError):
+            tasks.send(repo='User/private', prompt='x', fresh=True)
+        self.assertEqual(self.created, [])
+
+    def test_lost_post_is_recovered_by_reconcile_without_reposting(self):
+        pending = self.lose_post()
+        nonce = pending.stem
+        with self.assertRaisesRegex(BridgeError, 'reconcile'):
+            self.plain()
+        self.listed = [self.issue()]
+        result = tasks.reconcile(nonce)
+        self.assertEqual(result['action'], 'recovered')  # Live state is offline in this test.
+        self.assertFalse(pending.exists())
+        task = tasks.get_task(nonce)
+        self.assertEqual(task['issue_url'], 'https://github.com/User/private/issues/42')
+        self.assertEqual(self.plain()['action'], 'check_existing')
+        self.assertEqual(len(self.created), 1)
+        self.assertEqual(tasks.reconcile(nonce)['action'], 'nothing_pending')
+
+    def test_reconcile_refuses_duplicates_and_edited_issues(self):
+        pending = self.lose_post()
+        self.listed = [self.issue(42), self.issue(43)]
+        with self.assertRaisesRegex(BridgeError, '多张'):
+            tasks.reconcile(pending.stem)
+        self.listed = [dict(self.issue(), body='edited')]
+        with self.assertRaisesRegex(BridgeError, '改动'):
+            tasks.reconcile(pending.stem)
+        self.assertTrue(pending.exists())
+
+    def test_absent_issue_needs_waiting_and_explicit_flag(self):
+        pending = self.lose_post(created=False)
+        with self.assertRaisesRegex(BridgeError, '分钟'):
+            tasks.reconcile(pending.stem, clear_absent=True)
+        data = json.loads(pending.read_text())
+        data['started'] = '2000-01-01T00:00:00+00:00'
+        pending.write_text(json.dumps(data))
+        with self.assertRaisesRegex(BridgeError, 'clear-absent'):
+            tasks.reconcile(pending.stem)
+        self.assertTrue(pending.exists())
+        self.assertEqual(tasks.reconcile(pending.stem, clear_absent=True)['action'], 'cleared')
+        self.assertEqual(self.plain()['action'], 'notify_once')
+        self.assertEqual(len(self.created), 1)
+
+    def test_old_or_preparing_markers(self):
+        (self.root / ('a' * 12 + '.pending')).write_text(json.dumps(
+            dict(id='a' * 12, repo='User/private', started='2000-01-01T00:00:00+00:00', phase='preparing')))
+        self.assertEqual(tasks.reconcile('a' * 12)['action'], 'cleared')
+        # A marker from an older release has no phase: treat it as a possible write.
+        (self.root / ('b' * 12 + '.pending')).write_text(json.dumps(
+            dict(id='b' * 12, repo='User/private', started='2000-01-01T00:00:00+00:00')))
+        with self.assertRaisesRegex(BridgeError, 'clear-absent'):
+            tasks.reconcile('b' * 12)
+
+    def test_existing_issue_found_before_post_is_never_duplicated(self):
+        pending = self.lose_post()
+        pending.unlink()  # Simulate a marker removed by hand.
+        self.listed = [self.issue()]
+        with self.assertRaisesRegex(BridgeError, '已有编号'):
+            self.plain()
+        self.assertEqual(len(self.created), 1)
+        self.assertEqual(tasks.reconcile(pending.stem)['action'], 'recovered')
+
+    def test_listing_failure_before_post_does_not_write(self):
+        def broken(path, method='GET', data=None):
+            if method == 'GET':
+                raise BridgeError('network down')
+            return self.api(path, method, data)
+        with patch.object(tasks, 'api', broken), self.assertRaisesRegex(BridgeError, '未派单'):
+            self.plain()
+        self.assertEqual(self.created, [])
+        self.assertEqual(list(self.root.glob('*.pending')), [])
+
+
+class Projects(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.folder = self.root / 'website'
+        self.folder.mkdir()
+        self.calls = []
+
+        def fake(repo, slug, **options):
+            self.calls.append(options)
+            files = None if options['folder'] is None else {'a.txt': '100644 ' + '1' * 40}
+            return dict(repo=repo, base='projects/' + slug, sha='d' * 40, default_branch='main',
+                        created=False, project=slug, project_files=files, overwritten=[])
+        stub = patch.object(tasks.repos, 'prepare_project', side_effect=fake)
+        stub.start()
+        self.addCleanup(stub.stop)
+
+    def dispatch(self, **extra):
+        options = dict(repo='User/private', prompt='Improve the homepage', direct=True, project='web')
+        options.update(extra)
+        return tasks.send(**options)
+
+    def test_project_sync_records_local_manifest_and_targets_project_branch(self):
+        first = self.dispatch(folder=str(self.folder), include_changes=True, digest='e' * 64)
+        task = tasks.get_task(first['id'])
+        self.assertEqual((task['base'], task['project']), ('projects/web', 'web'))
+        self.assertIn('- 项目 `web`', self.created[0]['body'])
+        self.assertIn('PR 目标 `projects/web`', self.created[0]['body'])
+        state = tasks.project_state('web', 'User')
+        self.assertEqual(state['folder'], str(self.folder.resolve()))
+        self.assertEqual(state['files'], {'a.txt': '100644 ' + '1' * 40})
+        self.assertIsNone(self.calls[0]['base_files'])
+        self.assertNotIn('project_files', task)
+        # The next sync uses the recorded manifest as the three-way base.
+        self.dispatch(prompt='Second task', folder=str(self.folder), include_changes=True, digest='f' * 64)
+        self.assertEqual(self.calls[1]['base_files'], state['files'])
+        listing = tasks.projects()
+        self.assertEqual(listing[0]['branch'], 'projects/web')
+        self.assertEqual(listing[0]['files'], 1)
+
+    def test_project_name_is_bound_to_one_folder_and_repo(self):
+        self.dispatch(folder=str(self.folder), include_changes=True, digest='e' * 64)
+        other = self.root / 'other'
+        other.mkdir()
+        with self.assertRaisesRegex(BridgeError, '另一个文件夹'):
+            self.dispatch(prompt='x', folder=str(other), include_changes=True, digest='e' * 64)
+        self.assertEqual(len(self.created), 1)
+        self.assertEqual(list(self.root.glob('*.pending')), [])
+
+    def test_project_dedupe_does_not_change_earlier_ticket_numbers(self):
+        plain = tasks.send(repo='User/private', prompt='Improve the homepage', direct=True)
+        project = self.dispatch()
+        self.assertNotEqual(plain['id'], project['id'])
+        self.assertEqual(self.calls[0]['folder'], None)
+        with self.assertRaises(BridgeError):
+            self.dispatch(create=True)
+
+    def test_project_sync_flags_do_not_bypass_dedupe(self):
+        first = self.dispatch(folder=str(self.folder), include_changes=True, digest='e' * 64,
+                              overwrite_remote=True, allow_foreign_origin=True)
+        again = self.dispatch(folder=str(self.folder), include_changes=True, digest='e' * 64)
+        self.assertEqual((again['action'], again['id']), ('check_existing', first['id']))
+        self.assertEqual(len(self.created), 1)
+
+
+class Polish(Fixture):
+    """Regressions found in the final review."""
+
+    def plain(self, **extra):
+        return tasks.send(repo='User/private', prompt='Fix the failing tests', direct=True, **extra)
+
+    def invoke(self, *argv):
+        return cli.execute(cli.parser().parse_args(argv))
+
+    def test_cleared_marker_rechecks_from_the_original_attempt(self):
+        def lost(path, method='GET', data=None):
+            if method == 'POST':
+                raise BridgeError('timeout')
+            return self.api(path, method, data)
+        with patch.object(tasks, 'api', lost), self.assertRaises(BridgeError):
+            self.plain()
+        pending, = self.root.glob('*.pending')
+        data = json.loads(pending.read_text())
+        data['started'] = '2000-01-01T00:00:00+00:00'
+        pending.write_text(json.dumps(data))
+        self.assertEqual(tasks.reconcile(pending.stem, clear_absent=True)['action'], 'cleared')
+        absent = self.root / (pending.stem + '.absent')
+        self.assertTrue(absent.exists())
+        self.list_paths.clear()
+        self.assertEqual(self.plain()['action'], 'notify_once')
+        # The check before POST must reach back 30 days before the first attempt.
+        self.assertIn('since=1999-12-02T00:00:00Z', self.list_paths[0])
+        self.assertFalse(absent.exists())
+
+    def test_reconcile_recovers_old_issue_found_after_clear_absent(self):
+        def lost_after_create(path, method='GET', data=None):
+            if method == 'POST':
+                self.created.append(data)
+                raise BridgeError('timeout')
+            return self.api(path, method, data)
+        with patch.object(tasks, 'api', lost_after_create), self.assertRaises(BridgeError):
+            self.plain()
+        pending, = self.root.glob('*.pending')
+        nonce = pending.stem
+        data = json.loads(pending.read_text())
+        data['started'] = '2000-01-01T00:00:00+00:00'
+        pending.write_text(json.dumps(data))
+        self.assertEqual(tasks.reconcile(nonce, clear_absent=True)['action'], 'cleared')
+        absent = self.root / (nonce + '.absent')
+        self.assertTrue(absent.exists())
+        # Issue was actually created back in 2000; retrying send must stop and keep first_started.
+        issue = dict(number=42, title=self.created[0]['title'], body=self.created[0]['body'],
+                     user={'login': 'User'}, html_url='https://github.com/User/private/issues/42')
+        self.listed = [issue]
+        self.list_paths.clear()
+        with self.assertRaisesRegex(BridgeError, '已有编号'):
+            self.plain()
+        self.assertEqual(len(self.created), 1)
+        self.assertIn('since=1999-12-02T00:00:00Z', self.list_paths[-1])
+        self.list_paths.clear()
+        recovered = tasks.reconcile(nonce)
+        self.assertEqual(recovered['action'], 'recovered')
+        self.assertIn('since=1999-12-02T00:00:00Z', self.list_paths[-1])
+        self.assertFalse(pending.exists())
+        self.assertFalse(absent.exists())
+        self.assertEqual(tasks.get_task(nonce)['issue'], 42)
+
+    def test_live_state_is_saved_and_merged_tickets_are_not_queried_again(self):
+        first = self.plain()
+        self.live.side_effect = None
+        self.live.return_value = dict(state='open', blocked_by=None, pr_number=3)
+        again = self.plain()
+        self.assertEqual((again['action'], again['state']), ('check_existing', 'open'))
+        self.assertEqual(tasks.get_task(first['id'])['state'], 'open')
+        self.live.return_value = dict(state='merged', blocked_by=None)
+        second = self.plain()
+        self.assertEqual(tasks.get_task(first['id'])['state'], 'merged')
+        self.live.reset_mock()
+        self.live.return_value = dict(state='open', blocked_by=None)
+        self.assertEqual(self.plain()['id'], second['id'])
+        self.assertEqual([c.args[0]['id'] for c in self.live.call_args_list], [second['id']])
+
+    def test_unknown_live_state_is_reported_as_unknown(self):
+        self.plain()
+        self.assertEqual(self.plain()['state'], 'unknown')
+
+    def test_refresh_keeps_blocked_tickets_and_batches_requests(self):
+        ids = [tasks.send(repo='User/private', prompt=f'Task {n}', direct=True)['id'] for n in range(27)]
+        blocked = tasks.TASKS / (ids[0] + '.json')
+        record = json.loads(blocked.read_text())
+        record.update(state='changed', blocked_by='lineage')
+        blocked.write_text(json.dumps(record))
+        def progress(items):
+            return {t['id']: dict(state='open', pr_url='u', pr_number=1) for t in items}
+        with patch.object(review, 'progress_many', side_effect=progress) as batch:
+            result = self.invoke('list', '--refresh')
+        self.assertEqual(batch.call_count, 2)
+        self.assertEqual(result['refreshed'], 27)
+        states = {row['id']: row['state'] for row in result['tasks']}
+        self.assertEqual(states[ids[0]], 'changed')
+        self.assertEqual(states[ids[1]], 'open')
+        self.assertTrue(all(row['checked_at'] for row in result['tasks']))
+        self.assertEqual(json.loads(blocked.read_text())['blocked_by'], 'lineage')
+
+    def test_cli_reconcile_projects_fresh_and_project_dispatch(self):
+        self.assertEqual(self.invoke('projects'), [])
+        with self.assertRaises(BridgeError):
+            self.invoke('reconcile', 'a' * 12)
+        first = self.invoke('dispatch', '--repo', 'User/private', '--prompt', 'Same text')
+        self.assertEqual(self.invoke('reconcile', first['id'])['action'], 'nothing_pending')
+        fresh = self.invoke('dispatch', '--repo', 'User/private', '--prompt', 'Same text', '--fresh')
+        self.assertNotEqual(fresh['id'], first['id'])
+        with self.assertRaises(SystemExit):
+            cli.parser().parse_args(['send', '--repo', 'User/private', '--fresh'])
+        folder = self.root / 'site'
+        folder.mkdir()
+        meta = dict(repo='User/private', base='projects/site', sha='d' * 40, default_branch='main',
+                    created=False, project='site', project_files={'a': '100644 ' + '1' * 40},
+                    overwritten=[])
+        with patch.object(tasks.repos, 'prepare_project', return_value=meta) as sync:
+            task = self.invoke('dispatch', '--repo', 'User/private', '--project', 'site',
+                               '--folder', str(folder), '--digest', 'a' * 64, '--prompt', 'Polish')
+        self.assertEqual(task['action'], 'notify_once')
+        self.assertEqual(sync.call_args.kwargs['folder'], str(folder))
+        self.assertEqual(self.invoke('projects')[0]['slug'], 'site')
+        with self.assertRaises(BridgeError):
+            self.invoke('dispatch', '--repo', 'User/private', '--prompt', 'x', '--overwrite-remote')
+        self.assertEqual(len(self.created), 3)

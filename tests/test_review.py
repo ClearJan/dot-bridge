@@ -25,6 +25,7 @@ class ReviewTests(unittest.TestCase):
         self.compare = {
             "merge_base_commit": {"sha": self.task["sha"]}, "files": [{"filename": "app.py"}],
         }
+        self.compares = {}
         api = patch.object(review, "api", side_effect=self._api)
         self.api = api.start()
         self.addCleanup(api.stop)
@@ -37,7 +38,8 @@ class ReviewTests(unittest.TestCase):
             return {"data": {"viewer": {"login": "me"}, "repository": self.project}}
         self.assertEqual(method, "GET")
         self.assertTrue(path.startswith("repos/Team/test/compare/"))
-        return self.compare
+        key = path.split("/compare/")[1].split("?")[0]
+        return self.compares.get(key, self.compare)
 
     def _pr(self, head="b" * 40):
         pr = dict(number=7, state="OPEN", changedFiles=1, baseRefName=self.task["base"],
@@ -87,14 +89,94 @@ class ReviewTests(unittest.TestCase):
 
     def test_base_or_lineage_change_blocks_delivery(self):
         pr = self._pr()
-        for key, value in (("baseRefName", "main"), ("baseRefOid", "c" * 40),
-                           ("headRefOid", "d" * 40)):
+        for key, value, code in (("baseRefName", "main", "retargeted"),
+                                 ("headRefOid", "d" * 40, "head_moved")):
             with patch.dict(pr, {key: value}):
-                self.assertEqual(review.status(self.task)["state"], "changed")
+                result = review.status(self.task)
+                self.assertEqual((result["state"], result["blocked_by"]), ("changed", code))
                 self.assertRaises(review.BridgeError, review.diff, self.task)
         self.compare["merge_base_commit"]["sha"] = "b" * 40
-        self.assertEqual(review.status(self.task)["state"], "changed")
+        result = review.status(self.task)
+        self.assertEqual((result["state"], result["blocked_by"]), ("changed", "lineage"))
         self.assertRaises(review.BridgeError, review.checkout, self.task, "unused")
+
+    def test_advancing_target_branch_is_only_a_warning(self):
+        """Seven tasks share one start commit. Merging one must not block the other six."""
+        start, merged_tip = self.task["sha"], "e" * 40
+        pr = self._pr()
+        self.project["base"]["target"]["oid"] = merged_tip
+        pr["baseRefOid"] = merged_tip  # GitHub moves an open PR's base with the branch.
+        self.compares[f"{start}...{merged_tip}"] = {"status": "ahead"}
+        self.compares[f"{merged_tip}...{pr['headRefOid']}"] = {
+            "merge_base_commit": {"sha": start}, "files": [{"filename": "app.py"}]}
+        result = review.status(self.task)
+        self.assertEqual(result["state"], "open")
+        self.assertIsNone(result["blocked_by"])
+        self.assertEqual(result["warnings"], ["base_advanced"])
+        self.assertEqual(result["files"], ["app.py"])
+        self.assertTrue(result["files_complete"])
+        self.assertEqual(review.diff(self.task), "+example\n")
+        self.assertEqual(self.gh.call_args.args[0][1],
+                         f"repos/Team/test/compare/{merged_tip}...{pr['headRefOid']}")
+
+    def test_queued_task_survives_advancing_base(self):
+        start, tip = self.task["sha"], "e" * 40
+        self.project["base"]["target"]["oid"] = tip
+        self.compares[f"{start}...{tip}"] = {"status": "ahead"}
+        result = review.status(self.task)
+        self.assertEqual((result["state"], result["warnings"]), ("queued", ["base_advanced"]))
+
+    def test_rewritten_or_deleted_target_branch_blocks(self):
+        start, tip = self.task["sha"], "e" * 40
+        self._pr()
+        self.project["base"]["target"]["oid"] = tip
+        for relation in ("diverged", "behind"):
+            self.compares[f"{start}...{tip}"] = {"status": relation}
+            result = review.status(self.task)
+            self.assertEqual((result["state"], result["blocked_by"]), ("changed", "base_rewritten"))
+            self.assertRaises(review.BridgeError, review.diff, self.task)
+        self.project["base"] = None
+        self.assertEqual(review.status(self.task)["blocked_by"], "base_missing")
+
+    def test_rebase_onto_newer_base_warns_and_diffs_own_changes(self):
+        start, tip = self.task["sha"], "e" * 40
+        pr = self._pr()
+        self.project["base"]["target"]["oid"] = tip
+        pr["baseRefOid"] = tip
+        self.compares[f"{start}...{tip}"] = {"status": "ahead"}
+        self.compares[f"{start}...{pr['headRefOid']}"] = {
+            "merge_base_commit": {"sha": start},
+            "files": [{"filename": "other-task.py"}, {"filename": "app.py"}]}
+        self.compares[f"{tip}...{pr['headRefOid']}"] = {
+            "merge_base_commit": {"sha": tip}, "files": [{"filename": "app.py"}]}
+        result = review.status(self.task)
+        self.assertEqual(result["state"], "open")
+        self.assertEqual(result["warnings"], ["base_advanced", "rebased_onto_newer_base"])
+        self.assertEqual(result["files"], ["app.py"])
+        self.assertEqual(result["diff_base"], tip)
+
+    def test_batched_progress_uses_one_request(self):
+        tasks = [dict(self.task, id=f"job{n}", issue=n + 2, branch=f"dot/job{n}") for n in range(3)]
+        nodes = {
+            "t0": dict(nameWithOwner="Team/test", isPrivate=True, head=None,
+                       issue={"state": "OPEN", "comments": {"nodes": []}}, pullRequests={"nodes": [
+                           dict(number=9, state="OPEN", baseRefName=self.task["base"], headRefName="dot/job0",
+                                headRepository={"nameWithOwner": "Team/test"})]}),
+            "t1": dict(nameWithOwner="Team/test", isPrivate=True, head=None,
+                       issue={"state": "OPEN", "comments": {"nodes": [
+                           {"author": {"login": "me"}, "body": "DOT-ACK job1"}]}},
+                       pullRequests={"nodes": []}),
+            "t2": dict(nameWithOwner="Team/test", isPrivate=True, head=None,
+                       issue={"state": "OPEN", "comments": {"nodes": []}}, pullRequests={"nodes": [
+                           dict(number=11, state="MERGED", baseRefName=self.task["base"], headRefName="dot/job2",
+                                headRepository={"nameWithOwner": "Team/test"})]}),
+        }
+        with patch.object(review, "api", return_value={"data": dict(viewer={"login": "me"}, **nodes)}) as api:
+            found = review.progress_many(tasks)
+        api.assert_called_once()
+        self.assertEqual({k: v["state"] for k, v in found.items()},
+                         {"job0": "open", "job1": "working", "job2": "merged"})
+        self.assertEqual(found["job0"]["pr_url"], "https://github.com/Team/test/pull/9")
 
     def test_pinned_diff_and_merge(self):
         pr = self._pr()
@@ -109,6 +191,15 @@ class ReviewTests(unittest.TestCase):
         self.project["head"] = None
         self.project["base"]["target"]["oid"] = "e" * 40
         self.assertEqual(review.status(self.task)["state"], "merged")
+
+    def test_empty_closed_pr_reports_closed_but_blocks_diff_and_checkout(self):
+        pr = self._pr(head=self.task["sha"])
+        pr["state"] = "CLOSED"
+        pr["changedFiles"] = 0
+        self.project["head"] = None
+        self.assertEqual(review.status(self.task)["state"], "closed")
+        self.assertRaises(review.BridgeError, review.diff, self.task)
+        self.assertRaises(review.BridgeError, review.checkout, self.task, "unused")
 
     def test_checkout_no_overwrite_and_rejects_concurrent_push(self):
         self._pr()

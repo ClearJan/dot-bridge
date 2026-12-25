@@ -31,6 +31,13 @@ query($owner:String!, $name:String!, $issue:Int!, $base:String!, $head:String!, 
 }
 """
 
+_SHA = re.compile("[a-f0-9]{40}")
+TERMINAL = ("merged", "closed")
+WARNINGS = {
+    "base_advanced": "目标分支在派单后有新提交，属于正常情况，差异只按本任务计算。",
+    "rebased_onto_newer_base": "Dot 已把任务分支更新到较新的目标分支，差异按 PR 当前基点计算。",
+}
+
 
 def _read(task: dict) -> tuple[dict, str]:
     repo = validate_repo(task["repo"])
@@ -59,48 +66,86 @@ def _signal(comments: list, actors: set[str], task_id: str) -> str | None:
     tag = re.compile(r"DOT-(ACK|BLOCKED)\s+" + re.escape(task_id) + r"(?=\s|$)")
     for item in reversed(comments):
         login = (item.get("author") or {}).get("login", "").lower()
-        match = tag.match(item["body"].strip())
+        match = tag.match((item.get("body") or "").strip())
         if login in actors and match:
             return match.group(1)
     return None
 
 
+def _compare(repo: str, base: str, head: str) -> dict:
+    if not all(_SHA.fullmatch(s or "") for s in (base, head)):
+        raise BridgeError("无法核实 Git 提交号。")
+    result = api(f"repos/{repo}/compare/{base}...{head}?per_page=1")
+    if not isinstance(result, dict):
+        raise BridgeError("GitHub 未返回提交比较结果。")
+    return result
+
+
 def status(task: dict) -> dict:
-    """Report change provenance separately from GitHub's workflow state."""
+    """Report progress separately from integrity.
+
+    A target branch that merely moves forward is a warning. Deleted or rewritten
+    history, a retargeted PR or a branch that does not contain the ticket's start
+    commit block delivery.
+    """
     project, viewer = _read(task)
     repo, initial = task["repo"], task["sha"]
     base = (project["base"] or {}).get("target") or {}
     head = (project["head"] or {}).get("target") or {}
     issue = project["issue"]
-    result = {"pr_url": None, "pr_number": None, "head_sha": head.get("oid"), "files": []}
+    result = {"pr_url": None, "pr_number": None, "head_sha": head.get("oid"), "files": [],
+              "diff_base": None, "warnings": [], "blocked_by": None}
 
     def outcome(state, message):
-        return dict(result, state=state, message=message)
+        notes = [WARNINGS[w] for w in result["warnings"]]
+        return dict(result, state=state, message=" ".join([message, *notes]))
+
+    def blocked(code, message):
+        result["blocked_by"] = code
+        return outcome("changed", message)
 
     requests = [p for p in project["pullRequests"]["nodes"]
                 if p["headRefName"] == task["branch"] and
                 (p.get("headRepository") or {}).get("nameWithOwner", "").lower() == repo.lower()]
     pr = requests[0] if requests else None
     if pr and pr["baseRefName"] != task["base"]:
-        return outcome("changed", "同名分支的 PR 指向其他目标分支，请在 GitHub 核对。")
+        return blocked("retargeted", "同名分支的 PR 指向其他目标分支，请在 GitHub 核对。")
     if pr:
         result.update(pr_number=pr["number"], pr_url=f"https://github.com/{repo}/pull/{pr['number']}",
                       head_sha=pr["headRefOid"])
-        if pr["baseRefOid"] != initial:
-            return outcome("changed", "PR 的基准提交与派发时不同，请先审核差异。")
         if pr["state"] == "OPEN" and head.get("oid") != pr["headRefOid"]:
-            return outcome("changed", "PR 的源分支已变化或不可用，请稍后重新核对。")
-    if (not pr or pr["state"] == "OPEN") and base.get("oid") != initial:
-        return outcome("changed", "目标分支已变化或被删除，请核对基准提交。")
+            return blocked("head_moved", "PR 的源分支已变化或不可用，请稍后重新核对。")
+
+    # The target branch only matters while work is still pending or under review.
+    if not pr or pr["state"] == "OPEN":
+        tip = base.get("oid")
+        if not tip:
+            return blocked("base_missing", "目标分支已被删除，请在 GitHub 核对。")
+        if tip != initial:
+            relation = _compare(repo, initial, tip).get("status")
+            if relation != "ahead":
+                return blocked("base_rewritten", "目标分支的历史已被改写，不再包含派单起点，请人工核对。")
+            result["warnings"].append("base_advanced")
 
     sha = result["head_sha"]
+    lineage = None
     if sha and sha != initial:
-        if not all(re.fullmatch("[a-f0-9]{40}", s) for s in (initial, sha)):
-            raise BridgeError("无法核实 Git 提交号。")
-        comparison = api(f"repos/{repo}/compare/{initial}...{sha}?per_page=1")
-        if (comparison.get("merge_base_commit") or {}).get("sha") != initial:
-            return outcome("changed", "派发时的提交不是当前分支的祖先，请人工核对。")
-        result["files"] = [f["filename"] for f in comparison.get("files", [])]
+        lineage = _compare(repo, initial, sha)
+        if (lineage.get("merge_base_commit") or {}).get("sha") != initial:
+            return blocked("lineage", "派发时的提交不是当前分支的祖先，请人工核对。")
+        result["files"] = [f["filename"] for f in lineage.get("files", [])]
+        result["diff_base"] = initial
+    if pr and sha and sha != initial:
+        # Compare against the PR's own base so other merged tasks never leak in.
+        pr_base = pr.get("baseRefOid")
+        if pr_base and pr_base != initial and _SHA.fullmatch(pr_base):
+            own = _compare(repo, pr_base, sha)
+            merge_base = (own.get("merge_base_commit") or {}).get("sha")
+            if merge_base and merge_base != sha:
+                result["files"] = [f["filename"] for f in own.get("files", [])]
+                result["diff_base"] = pr_base
+                if merge_base != initial:
+                    result["warnings"].append("rebased_onto_newer_base")
     if pr:
         result["files_complete"] = len(result["files"]) == pr["changedFiles"]
         if pr["state"] == "MERGED":
@@ -108,7 +153,7 @@ def status(task: dict) -> dict:
         if pr["state"] == "CLOSED":
             return outcome("closed", "PR 已关闭，未合并。")
         if not sha or sha == initial:
-            return outcome("changed", "未找到可核对的 PR 变更。")
+            return blocked("empty_pr", "未找到可核对的 PR 变更。")
         return outcome("open", f"PR 已提交，等待审核。共修改 {pr['changedFiles']} 个文件。")
 
     if issue["state"] == "CLOSED":
@@ -124,18 +169,82 @@ def status(task: dict) -> dict:
     return outcome("queued", "Issue 已创建，尚未收到 Dot 的接单确认。")
 
 
+# ---------------------------------------------------------------------------
+# Batched progress for `list --refresh`: one GraphQL request, no integrity checks.
+
+_PROGRESS_FIELDS = """
+    issue(number:$i{n}) {{ state comments(last:100) {{ nodes {{ body author {{ login }} }} }} }}
+    head:ref(qualifiedName:$h{n}) {{ target {{ oid }} }}
+    pullRequests(first:20, headRefName:$b{n}, orderBy:{{field:CREATED_AT,direction:DESC}}) {{
+      nodes {{ number state baseRefName headRefName headRepository {{ nameWithOwner }} }}
+    }}
+"""
+
+
+def progress_many(items: list[dict]) -> dict:
+    """Return {task_id: {state, pr_url, pr_number}} for many tasks in a single request."""
+    if not items:
+        return {}
+    params, blocks, variables = [], [], {}
+    for n, task in enumerate(items):
+        owner, name = validate_repo(task["repo"]).split("/")
+        if not re.fullmatch(r"[1-9][0-9]*", str(task.get("issue"))):
+            raise BridgeError("任务缺少有效的 GitHub Issue 编号。")
+        params.append(f"$o{n}:String!, $n{n}:String!, $i{n}:Int!, $h{n}:String!, $b{n}:String!")
+        variables.update({f"o{n}": owner, f"n{n}": name, f"i{n}": int(task["issue"]),
+                          f"h{n}": f"refs/heads/{task['branch']}", f"b{n}": task["branch"]})
+        blocks.append(f"  t{n}:repository(owner:$o{n}, name:$n{n}) {{ nameWithOwner isPrivate"
+                      + _PROGRESS_FIELDS.format(n=n) + "  }")
+    query = "query(" + ", ".join(params) + ") {\n  viewer { login }\n" + "\n".join(blocks) + "\n}"
+    response = api("graphql", "POST", {"query": query, "variables": variables})
+    if not response or response.get("errors"):
+        raise BridgeError("GitHub 未返回完整任务信息，请检查网络和仓库权限。")
+    data = response.get("data") or {}
+    viewer = (data.get("viewer") or {}).get("login", "")
+    found = {}
+    for n, task in enumerate(items):
+        repo = task["repo"]
+        if task.get("login") and viewer.casefold() != task["login"].casefold():
+            raise BridgeError("GitHub 账号已变化，请切回创建这些工单的账号再操作。")
+        project = data.get(f"t{n}") or {}
+        if (project.get("isPrivate") is not True
+                or project.get("nameWithOwner", "").lower() != repo.lower() or not project.get("issue")):
+            found[task["id"]] = dict(state="unknown", pr_url=None, pr_number=None)
+            continue
+        prs = [p for p in project["pullRequests"]["nodes"]
+               if p["headRefName"] == task["branch"] and p["baseRefName"] == task["base"]
+               and (p.get("headRepository") or {}).get("nameWithOwner", "").lower() == repo.lower()]
+        pr = prs[0] if prs else None
+        info = dict(pr_url=None, pr_number=None)
+        if pr:
+            info.update(pr_number=pr["number"], pr_url=f"https://github.com/{repo}/pull/{pr['number']}")
+            info["state"] = {"MERGED": "merged", "CLOSED": "closed"}.get(pr["state"], "open")
+        elif project["issue"]["state"] == "CLOSED":
+            info["state"] = "closed"
+        else:
+            signal = _signal(project["issue"]["comments"]["nodes"],
+                             {viewer.lower(), repo.split("/")[0].lower()}, task["id"])
+            info["state"] = ("blocked" if signal == "BLOCKED" else "working"
+                             if signal == "ACK" or (project.get("head") or {}).get("target") else "queued")
+        found[task["id"]] = info
+    return found
+
+
 def _delivery(task):
     result = status(task)
-    if not (result["state"] in ("open", "merged", "closed")
-            and result["pr_number"] and result["head_sha"]):
-        raise BridgeError(result["message"])
+    if (result["blocked_by"] or result["state"] not in ("open", "merged", "closed")
+            or not result["pr_number"] or not result["head_sha"]
+            or result["head_sha"] == task["sha"]):
+        raise BridgeError("未找到可核对的 PR 变更。" if result["head_sha"] == task["sha"]
+                          else result["message"])
     return result
 
 
 def diff(task: dict) -> str:
     """Compare immutable commit IDs so later pushes cannot replace the diff."""
-    sha = _delivery(task)["head_sha"]
-    endpoint = f"repos/{task['repo']}/compare/{task['sha']}...{sha}"
+    result = _delivery(task)
+    sha, base = result["head_sha"], result["diff_base"] or task["sha"]
+    endpoint = f"repos/{task['repo']}/compare/{base}...{sha}"
     return gh(["api", endpoint, "--hostname", "github.com",
                "-H", "Accept: application/vnd.github.diff"], strip=False)
 
@@ -170,4 +279,5 @@ def checkout(task: dict, destination: str) -> dict:
     except BaseException:
         shutil.rmtree(path, ignore_errors=True)
         raise
-    return dict(result, path=str(path), message="已创建独立审核副本，未执行项目代码或合并。")
+    return dict(result, path=str(path),
+                message="已创建独立审核副本（detached HEAD，无推送远端），未执行项目代码或合并。文件可以修改，但不会自动推送。")
