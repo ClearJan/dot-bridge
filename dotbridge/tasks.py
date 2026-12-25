@@ -75,6 +75,28 @@ def load(file: Path):
     return data
 
 
+def _exists(file: Path) -> bool:
+    """Unlike Python 3.14+ Path.exists(), never confuse PermissionError with absence."""
+    try:
+        file.stat()
+        return True
+    except FileNotFoundError:
+        return False
+    except PermissionError as exc:
+        raise BridgeError(SANDBOX_HINT) from exc
+
+
+def _list_dir(folder: Path, suffix: str) -> list[Path]:
+    """Unlike Path.glob(), surface sandbox PermissionError instead of returning []."""
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return []
+    except PermissionError as exc:
+        raise BridgeError(SANDBOX_HINT) from exc
+    return [folder / name for name in names if name.endswith(suffix)]
+
+
 def account():
     # Retry only the read-only login lookup, never a repository or issue write.
     for attempt in range(2):
@@ -101,7 +123,7 @@ def account():
 
 def read_profile(login: str):
     """Read an existing binding atomically without creating a data directory."""
-    if not PROFILE.exists():
+    if not _exists(PROFILE):
         return None
     cfg = load(PROFILE)
     if (not isinstance(cfg, dict) or not isinstance(cfg.get('login'), str)
@@ -193,7 +215,7 @@ def _ensure_default_repo(login, pending):
     """Under the profile lock, reconcile a previous attempt before considering creation."""
     repo = validate_repo(f'{login}/{DEFAULT_REPO}')
     intent = dict(repo=repo.casefold())
-    if pending.exists() and load(pending) != intent:
+    if _exists(pending) and load(pending) != intent:
         raise BridgeError(ACCOUNT_CHANGED)
     try:
         # An existing eligible repo also resolves an earlier uncertain creation.
@@ -203,7 +225,7 @@ def _ensure_default_repo(login, pending):
         if str(exc) != 'HTTP 404' and not str(exc).endswith('(HTTP 404)'):
             raise
     uncertain = f'上次创建 {repo} 的结果未确认，请在 GitHub 核对。不会重复创建或改用其他名称。'
-    if pending.exists():
+    if _exists(pending):
         raise BridgeError(uncertain)
     _confirm_no_private_repos(login)
     save(pending, intent)
@@ -276,7 +298,7 @@ def get_task(ticket: str, *, login=None) -> dict:
 
 
 def history() -> list[dict]:
-    paths = [p for p in TASKS.glob('*.json') if TASK_ID.fullmatch(p.stem)]
+    paths = [p for p in _list_dir(TASKS, '.json') if TASK_ID.fullmatch(p.stem)]
     if not paths:
         return []
     login = account()
@@ -396,8 +418,8 @@ def reconcile(ticket, *, clear_absent=False):
     cfg = profile()
     pending = DATA/(ticket+'.pending')
     with locked():
-        if not pending.exists():
-            if (TASKS/(ticket+'.json')).exists():
+        if not _exists(pending):
+            if _exists(TASKS/(ticket+'.json')):
                 return dict(id=ticket, action='nothing_pending',
                             message='本机已有这张工单的完整记录，无需恢复。需要继续通知时用 resume。')
             raise BridgeError('没有找到这个编号的待确认记录。')
@@ -415,7 +437,7 @@ def reconcile(ticket, *, clear_absent=False):
         earliest = started
         if info.get('first_started'):
             earliest = min(earliest, _parse_time(info['first_started']))
-        if absent.exists():
+        if _exists(absent):
             earliest = min(earliest, _parse_time(load(absent).get('started')))
         found = _find_issues(repo, cfg['login'], _ticket_prefix(cfg, ticket), earliest - ISSUE_LOOKBACK)
         if len(found) > 1:
@@ -468,7 +490,7 @@ def _project_file(slug):
 
 def project_state(slug, login):
     path = _project_file(slug)
-    if not path.exists():
+    if not _exists(path):
         return None
     state = load(path)
     if (not isinstance(state, dict) or state.get('slug') != slug
@@ -483,7 +505,7 @@ def projects():
     login = account()
     read_profile(login)
     rows = []
-    for path in sorted((DATA/'projects').glob('*.json')):
+    for path in sorted(_list_dir(DATA/'projects', '.json')):
         if repos.SLUG.fullmatch(path.stem):
             state = project_state(path.stem, login)
             rows.append({k: state.get(k) for k in ('slug', 'repo', 'folder', 'last_sync', 'updated_at')}
@@ -514,7 +536,7 @@ def _chain(request_hash, login, fresh):
     """Deterministic ticket numbers: a retry after a timeout always lands on the same slot."""
     nonce = request_hash[:12]
     for _ in range(64):
-        if (DATA/(nonce+'.pending')).exists() or not (TASKS/(nonce+'.json')).exists():
+        if _exists(DATA/(nonce+'.pending')) or not _exists(TASKS/(nonce+'.json')):
             return nonce, None
         saved = get_task(nonce, login=login)
         if saved.get('request_hash') != request_hash:
@@ -585,7 +607,7 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
             nonce = request_id
             if not isinstance(nonce, str) or not TASK_ID.fullmatch(nonce):
                 raise BridgeError('派单请求编号无效。')
-            saved = get_task(nonce, login=cfg['login']) if (TASKS/(nonce+'.json')).exists() else None
+            saved = get_task(nonce, login=cfg['login']) if _exists(TASKS/(nonce+'.json')) else None
             if saved and (saved['repo'].casefold() != repo.casefold() or saved['title'] != title
                           or saved.get('request_hash') != request_hash):
                 raise BridgeError('请求编号与原单内容不符或原单缺少校验记录，请先核对，勿重复派单。')
@@ -601,7 +623,7 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
             return dict(saved, replay=True, notice='已找回原工单，请先核对任务状态和 Dot 对话，避免重复通知。')
         ticket = TASKS/(nonce+'.json')
         pending = DATA/(nonce+'.pending')
-        if pending.exists():
+        if _exists(pending):
             raise BridgeError(_pending_hint(nonce))
         if not create:
             check = private_repo(repo)
@@ -649,7 +671,7 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
         # back then must still be found here and in any later reconcile.
         absent = DATA/(nonce+'.absent')
         earliest = _parse_time(started)
-        if absent.exists():
+        if _exists(absent):
             earliest = min(earliest, _parse_time(load(absent).get('started')))
         first_started = earliest.isoformat(timespec='seconds')
         save(pending, dict(id=nonce, repo=repo, started=started, first_started=first_started,

@@ -480,3 +480,14 @@ class Polish(Fixture):
         with self.assertRaises(BridgeError):
             self.invoke('dispatch', '--repo', 'User/private', '--prompt', 'x', '--overwrite-remote')
         self.assertEqual(len(self.created), 3)
+
+    def test_sandbox_permission_error_on_local_data_never_masquerades_as_empty(self):
+        denied = PermissionError(1, 'Operation not permitted')
+        with patch.object(tasks.os, 'listdir', side_effect=denied):
+            with self.assertRaisesRegex(BridgeError, '沙箱'):
+                tasks.history()
+            with self.assertRaisesRegex(BridgeError, '沙箱'):
+                tasks.projects()
+        with patch.object(Path, 'stat', side_effect=denied):
+            with self.assertRaisesRegex(BridgeError, '沙箱'):
+                tasks.read_profile('User')
