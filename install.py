@@ -24,12 +24,14 @@ PREVIOUS = [
     *(Path('dotbridge', name + '.py') for name in
       ('__init__', 'cli', 'common', 'repos', 'review', 'tasks')),
 ]
-FILES = PREVIOUS + [FIXED]
+WITH_FIXED = PREVIOUS + [FIXED]
+REFERENCES = [Path('references', name + '.md') for name in ('setup', 'recovery', 'projects', 'review')]
+FILES = WITH_FIXED + REFERENCES
 EXECUTABLES = {Path('bin/dot-bridge'), FIXED}
 # Match each shipped manifest exactly, including the release before dot-fixed.
 LEGACY = PREVIOUS + [Path('web/index.html'), Path('dotbridge/server.py')]
 LEGACY_FULL = LEGACY + [Path('install.py'), Path('github-login.command'), Path('dotbridge/onboarding.py')]
-KNOWN_MANIFESTS = [set(map(str, paths)) for paths in (FILES, PREVIOUS, LEGACY, LEGACY_FULL)]
+KNOWN_MANIFESTS = [set(map(str, paths)) for paths in (FILES, WITH_FIXED, PREVIOUS, LEGACY, LEGACY_FULL)]
 
 
 @contextmanager
@@ -93,14 +95,16 @@ def _inspect(home, relative, hashes):
     saved = json.loads(manifest)
     if not isinstance(saved, dict) or saved.keys() not in KNOWN_MANIFESTS:
         return 'conflict', {}
-    if str(FIXED) not in saved:
-        with _directory(home, relative / FIXED.parent) as directory:
-            try:
-                os.stat(FIXED.name, dir_fd=directory, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                return 'conflict', {}
+    # A file this release adds must not already exist: never overwrite unknown content.
+    for new in FILES:
+        if str(new) in saved:
+            continue
+        try:
+            with _directory(home, relative / new.parent) as directory:
+                os.stat(new.name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        return 'conflict', {}
     current = saved == hashes
     for name in saved:
         path = Path(name)
@@ -192,7 +196,7 @@ def install(home, target='both'):
                     if str(file) in saved:
                         _verify(directory, file, saved)
                     _replace(directory, file.name, body, 0o755 if file in EXECUTABLES else 0o644,
-                             exclusive=file == FIXED and str(file) not in saved)
+                             exclusive=file != MANIFEST and str(file) not in saved)
     except (OSError, ValueError, RuntimeError) as exc:
         raise SystemExit(f'无法安装 Skill，{exc}') from exc
     return [home / path for path in paths]

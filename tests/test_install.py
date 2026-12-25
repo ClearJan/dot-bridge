@@ -17,7 +17,9 @@ PREVIOUS = {
     'dotbridge/__init__.py', 'dotbridge/cli.py', 'dotbridge/common.py',
     'dotbridge/repos.py', 'dotbridge/review.py', 'dotbridge/tasks.py',
 }
-RUNTIME = PREVIOUS | {'bin/dot-fixed'}
+WITH_FIXED = PREVIOUS | {'bin/dot-fixed'}
+REFERENCES = {f'references/{name}.md' for name in ('setup', 'recovery', 'projects', 'review')}
+RUNTIME = WITH_FIXED | REFERENCES
 FIRST = PREVIOUS | {'web/index.html', 'dotbridge/server.py'}
 SECOND = FIRST | {'install.py', 'github-login.command', 'dotbridge/onboarding.py'}
 
@@ -107,6 +109,20 @@ class SkillInstall(TestCase):
             dest.write_bytes(b'previous release')
             manifest[path] = hashlib.sha256(dest.read_bytes()).hexdigest()
         (directory / install.MANIFEST).write_text(json.dumps(manifest))
+
+    def test_ten_file_release_gains_references_without_overwriting_unknown_files(self):
+        self.previous_release(self.codex, WITH_FIXED)
+        self.assertEqual(install.status(self.home)['codex'], 'outdated')
+        install.install(self.home, 'codex')
+        self.assert_runtime(self.codex)
+        self.previous_release(self.antigravity, WITH_FIXED)
+        stray = self.antigravity / 'references/setup.md'
+        stray.parent.mkdir()
+        stray.write_text('my notes')
+        self.assertEqual(install.status(self.home)['antigravity'], 'conflict')
+        with self.assertRaises(SystemExit):
+            install.install(self.home, 'antigravity')
+        self.assertEqual(stray.read_text(), 'my notes')
 
     def test_nine_file_release_adds_fixed_and_repairs_its_execute_bit(self):
         self.previous_release(self.codex, PREVIOUS)
