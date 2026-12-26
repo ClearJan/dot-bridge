@@ -382,24 +382,26 @@ def resume(ticket):
 
 
 # ---------------------------------------------------------------------------
-# Uncertain writes: find an Issue by its exact ticket prefix, never by search.
+# Uncertain writes: list by creator and time, never rely on search indexing.
 
-def _ticket_prefix(cfg, nonce):
-    return f"[{cfg['channel']}] {nonce} ·"
-
-
-def _find_issues(repo, login, prefix, since):
-    """List Issues created by this login since a moment and match the exact title prefix."""
+def _find_issues(repo, cfg, ticket, since):
+    """A matching title OR body stops a new POST. Restoration requires both intact."""
+    prefix = f"[{cfg['channel']}] {ticket} ·"
+    markers = {f'# Dot Bridge · {ticket}', f'- 交付分支 `dot/{ticket}`'}
     stamp = since.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     found = []
     for page in range(1, 21):
-        rows = api(f'repos/{validate_repo(repo)}/issues?creator={quote(login)}&state=all'
+        rows = api(f'repos/{validate_repo(repo)}/issues?creator={quote(cfg["login"])}&state=all'
                    f'&since={stamp}&per_page=100&page={page}')
         if not isinstance(rows, list):
             raise BridgeError('GitHub 未返回 Issue 列表，无法确认。')
         for item in rows:
-            if (isinstance(item, dict) and 'pull_request' not in item
-                    and str(item.get('title', '')).startswith(prefix)):
+            if isinstance(item, dict) and 'pull_request' in item:
+                continue
+            if not isinstance(item, dict) or not isinstance(item.get('title'), str):
+                raise BridgeError('GitHub 未返回完整的 Issue 信息，无法确认。')
+            if (item['title'].startswith(prefix)
+                    or not markers.isdisjoint(str(item.get('body') or '').splitlines())):
                 found.append(item)
         if len(rows) < 100:
             return found
@@ -409,6 +411,41 @@ def _find_issues(repo, login, prefix, since):
 def _pending_hint(nonce):
     return (f'请求 {nonce} 上次写入结果未确认。不要重发，请运行 {COMMAND} reconcile {nonce} 核对；'
             '它会在 GitHub 上查找原单并恢复记录。')
+
+
+def _prior_attempts(absent, ticket, repo, started):
+    """A cleared write may surface later, even after another attempt on a new base."""
+    if not _exists(absent):
+        return started, {}
+    record = load(absent)
+    if (not isinstance(record, dict) or record.get('id') != ticket
+            or validate_repo(record.get('repo')).casefold() != repo.casefold()
+            or not isinstance(record.get('attempts', {}), dict)):
+        raise BridgeError('旧工单的核对记录无效，请人工核对。')
+    earliest = min(started, _parse_time(record.get('started')))
+    # Older versions remember only when the first POST was attempted.
+    return earliest, record.get('attempts', {})
+
+
+def _check_attempts(attempts, ticket, repo, login):
+    for digest, task in attempts.items():
+        if (not isinstance(task, dict) or task.get('id') != ticket
+                or validate_repo(task.get('repo')).casefold() != repo.casefold()
+                or not isinstance(task.get('login'), str) or task['login'].casefold() != login.casefold()
+                or task.get('branch') != 'dot/' + ticket
+                or not isinstance(task.get('base'), str)
+                or not isinstance(task.get('created_at'), str)
+                or not re.fullmatch('[a-f0-9]{40}', str(task.get('sha')))
+                or not re.fullmatch('[a-f0-9]{64}', str(digest))
+                or task.get('issue_hash') != digest):
+            raise BridgeError('工单恢复记录与原请求不符，请人工核对。')
+
+
+def _check_created_repo(repo, login, current, attempts):
+    """Do not switch to a replacement repository with the same name."""
+    if (repo.split('/')[0].casefold() != login.casefold() or type(current.get('id')) is not int
+            or not attempts or any(t.get('created_repo_id') != current['id'] for t in attempts.values())):
+        raise BridgeError('无法确认原私库归属，请本人核对后明确选择已有私库，未重新建库。')
 
 
 def reconcile(ticket, *, clear_absent=False):
@@ -437,22 +474,30 @@ def reconcile(ticket, *, clear_absent=False):
         earliest = started
         if info.get('first_started'):
             earliest = min(earliest, _parse_time(info['first_started']))
-        if _exists(absent):
-            earliest = min(earliest, _parse_time(load(absent).get('started')))
-        found = _find_issues(repo, cfg['login'], _ticket_prefix(cfg, ticket), earliest - ISSUE_LOOKBACK)
+        earliest, attempts = _prior_attempts(absent, ticket, repo, earliest)
+        if info.get('task') is not None:
+            if not isinstance(info.get('issue_hash'), str):
+                raise BridgeError('待确认记录缺少有效摘要，请人工核对。')
+            attempts.setdefault(info['issue_hash'], info['task'])
+        _check_attempts(attempts, ticket, repo, cfg['login'])
+        current = private_repo(repo)
+        if any('created_repo_id' in t for t in attempts.values()):
+            _check_created_repo(repo, cfg['login'], current, attempts)
+        found = _find_issues(repo, cfg, ticket, earliest - ISSUE_LOOKBACK)
         if len(found) > 1:
             links = '、'.join(str(i.get('html_url')) for i in found)
             raise BridgeError(f'GitHub 上找到多张同号工单：{links}。请本人决定保留哪一张，本工具不做处理。')
         if found:
             issue = found[0]
-            task = info.get('task')
             number = issue.get('number')
-            if ((issue.get('user') or {}).get('login', '').casefold() != cfg['login'].casefold()
+            if (not isinstance(issue.get('user'), dict)
+                    or not isinstance(issue['user'].get('login'), str)
+                    or issue['user']['login'].casefold() != cfg['login'].casefold()
                     or type(number) is not int or number < 1):
                 raise BridgeError('找到的工单作者或编号不符，请人工核对。')
             url = f'https://github.com/{repo}/issues/{number}'
-            if (not isinstance(task, dict) or task.get('id') != ticket
-                    or info.get('issue_hash') != fingerprint(issue.get('title'), issue.get('body'))):
+            task = attempts.get(fingerprint(issue.get('title'), issue.get('body')))
+            if task is None:
                 raise BridgeError(f'找到了工单 {url}，但内容已改动或本机记录来自旧版本，'
                                   '无法自动恢复。请本人核对后决定是否通知 Dot。')
             task = dict(task, issue=number, issue_url=url)
@@ -468,9 +513,9 @@ def reconcile(ticket, *, clear_absent=False):
             if not clear_absent:
                 raise BridgeError('GitHub 上没有找到这张工单。确认无误后可加 --clear-absent 清除标记，'
                                   '之后才能重新派单；重新派单前仍会再查一次。')
-            # Remember the original attempt so the pre-POST check still covers it.
+            # Retain all attempted payload hashes and their corresponding immutable bases.
             save(absent, dict(id=ticket, repo=repo, started=earliest.isoformat(timespec='seconds'),
-                              cleared=now(), schema=SCHEMA))
+                              attempts=attempts, cleared=now(), schema=SCHEMA))
             pending.unlink()
             return dict(id=ticket, action='cleared', message='已确认 GitHub 上没有这张工单，标记已清除，可以重新派单。')
     try:
@@ -494,7 +539,9 @@ def project_state(slug, login):
         return None
     state = load(path)
     if (not isinstance(state, dict) or state.get('slug') != slug
-            or not isinstance(state.get('files'), dict) or not isinstance(state.get('folder'), str)):
+            or not isinstance(state.get('files'), dict) or not isinstance(state.get('folder'), str)
+            or not isinstance(state.get('last_sync'), str)
+            or not re.fullmatch('[0-9a-f]{40}', state['last_sync'])):
         raise BridgeError(f'本机项目记录 {slug} 格式错误，请人工核对。')
     if str(state.get('login', '')).casefold() != login.casefold():
         raise BridgeError(ACCOUNT_CHANGED)
@@ -519,23 +566,25 @@ def projects():
 def _live_state(task):
     """Fresh GitHub state, saved locally. Any failure means 'unknown', treated as active.
 
-    A merged PR can never become unmerged, so a cached 'merged' is trusted without a
-    request. A closed PR or Issue can be reopened, so it is always checked again.
+    Reuse only a merge whose target and lineage passed a full status check.
+    A closed PR or Issue can be reopened, so it is always checked again.
     """
-    if task.get('state') == 'merged':
+    if task.get('state') == 'merged' and task.get('verified') is True and not task.get('blocked_by'):
         return 'merged'
     try:
         info = review.status(task)
     except Exception:  # noqa: BLE001 - network, auth or schema problems all mean unknown.
         return None
-    save(TASKS/(task['id']+'.json'), dict(task, **info, checked_at=now(), verified=True))
+    _save_status(task, info, verified=True)
     return 'changed' if info.get('blocked_by') else info.get('state')
 
 
 def _chain(request_hash, login, fresh):
     """Deterministic ticket numbers: a retry after a timeout always lands on the same slot."""
     nonce = request_hash[:12]
-    for _ in range(64):
+    seen = set()
+    while nonce not in seen:
+        seen.add(nonce)
         if _exists(DATA/(nonce+'.pending')) or not _exists(TASKS/(nonce+'.json')):
             return nonce, None
         saved = get_task(nonce, login=login)
@@ -546,19 +595,20 @@ def _chain(request_hash, login, fresh):
             if state not in review.TERMINAL:
                 return nonce, dict(saved, state=state or 'unknown')
         nonce = fingerprint(request_hash, nonce)[:12]
-    raise BridgeError('同一段任务说明的工单过多，请改写任务说明。')
+    raise BridgeError('历史工单编号出现循环，请核对本机记录，未创建新工单。')
 
 
 def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=False,
          title='', request_id=None, digest=None, direct=False, owner_only=False,
-         project=None, overwrite_remote=False, allow_foreign_origin=False, fresh=False) -> dict:
+         project=None, overwrite_remote=False, conflict_token=None, allow_foreign_origin=False,
+         fresh=False) -> dict:
     flags = (create, include_changes, overwrite_remote, allow_foreign_origin, fresh)
     if any(type(flag) is not bool for flag in flags):
         raise BridgeError('仓库和同步选项无效。')
     cfg = profile()
     if owner_only and (create or folder is not None or include_changes or digest is not None
                        or request_id is not None or title or not direct or project is not None
-                       or overwrite_remote or allow_foreign_origin or fresh):
+                       or overwrite_remote or conflict_token is not None or allow_foreign_origin or fresh):
         raise BridgeError('quick 仅接受已有私库名称和任务正文。')
     if fresh and (request_id is not None or not direct):
         raise BridgeError('--fresh 只用于 dispatch，且不能与 --request-id 同用。')
@@ -568,6 +618,10 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
             raise BridgeError('项目模式只使用已有私库，不能与 --new 同用。')
     if (overwrite_remote or allow_foreign_origin) and not (project is not None and folder):
         raise BridgeError('--overwrite-remote 和 --allow-foreign-origin 只用于同步项目文件夹。')
+    if (overwrite_remote != (conflict_token is not None) or
+            overwrite_remote and (not isinstance(conflict_token, str)
+                                  or not re.fullmatch('[0-9a-f]{64}', conflict_token))):
+        raise BridgeError('覆盖前请先普通同步并核对完整清单，确认后同时提供 --overwrite-remote 和 --conflict-token。')
     target = cfg.get('repo')
     if target and (create or (repo not in (None, 'default') and repo.casefold() != target.casefold())):
         raise BridgeError('已固定一个私库，禁止新建或改投其他仓库。切换请先明确指定 use-repo。')
@@ -611,10 +665,8 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
             if saved and (saved['repo'].casefold() != repo.casefold() or saved['title'] != title
                           or saved.get('request_hash') != request_hash):
                 raise BridgeError('请求编号与原单内容不符或原单缺少校验记录，请先核对，勿重复派单。')
-        elif direct:
-            nonce, saved = _chain(request_hash, cfg['login'], fresh)
         else:
-            nonce, saved = secrets.token_hex(6), None
+            nonce, saved = _chain(request_hash, cfg['login'], fresh)
         if saved:
             if direct:
                 return dict(id=nonce, repo=saved['repo'], issue_url=saved['issue_url'],
@@ -632,9 +684,28 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
         if folder and not re.fullmatch('[a-f0-9]{64}',digest or ''):
             raise BridgeError('请先预览本机文件并确认清单。')
         started = now()
+        absent = DATA/(nonce+'.absent')
+        earliest, attempts = _prior_attempts(absent, nonce, repo, _parse_time(started))
+        first_started = earliest.isoformat(timespec='seconds')
+        _check_attempts(attempts, nonce, repo, cfg['login'])
+        if create and _exists(absent):
+            _check_created_repo(repo, cfg['login'], private_repo(repo), attempts)
+        if attempts:
+            if any(t.get('request_hash') != request_hash for t in attempts.values()):
+                raise BridgeError('请求编号与原单内容不符，请先核对，勿重复派单。')
+            # Check for a delayed Issue before uploading again.
+            # The separate pre-POST check below also catches Issues appearing during sync.
+            if _find_issues(repo, cfg, nonce, earliest - ISSUE_LOOKBACK):
+                save(pending, dict(id=nonce, repo=repo, started=started, first_started=first_started,
+                                   phase='posting', schema=SCHEMA))
+                raise BridgeError(f'GitHub 上已有编号 {nonce} 的工单，未重复创建。' + _pending_hint(nonce))
         save(pending, dict(id=nonce, repo=repo, started=started, phase='preparing', schema=SCHEMA))
         try:
-            if project is not None:
+            if create and attempts:
+                # The first attempt already created the repository and imported the snapshot.
+                # Read the current default branch without reissuing a create or push.
+                meta = repos.prepare(repo)
+            elif project is not None:
                 state = project_state(project, cfg['login'])
                 where = str(Path(folder).expanduser().resolve()) if folder else None
                 if state and state.get('repo', '').casefold() != repo.casefold():
@@ -644,7 +715,9 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
                 meta = repos.prepare_project(repo, project, login=cfg['login'], folder=folder or None,
                                              expected_digest=digest,
                                              base_files=state['files'] if state else None,
+                                             last_sync=state['last_sync'] if state else None,
                                              overwrite_remote=overwrite_remote,
+                                             conflict_token=conflict_token,
                                              allow_foreign_origin=allow_foreign_origin)
                 if meta.get('project_files') is not None:
                     save(_project_file(project), dict(
@@ -656,6 +729,10 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
                 meta = repos.prepare(repo, create=create, folder=folder or None,
                                      include_changes=include_changes, expected_digest=digest)
             check = private_repo(repo)
+            if create and attempts:
+                _check_created_repo(repo, cfg['login'], check, attempts)
+                if any((meta['base'], meta['sha']) != (t['base'], t['sha']) for t in attempts.values()):
+                    raise BridgeError('原私库起点已变化，请本人核对后明确选择已有私库，未重新建库。')
             if check.get('has_issues') is False:
                 raise BridgeError('仓库未启用 Issues，未派发任务。')
         except Exception:
@@ -663,22 +740,18 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
             raise
         task = dict(meta, id=nonce, created_at=now(), branch='dot/'+nonce, title=title,
                     state='queued', login=cfg['login'], schema=SCHEMA)
+        if create:
+            task['created_repo_id'] = check.get('id')
         data = dict(title=f"[{cfg['channel']}] {nonce} · {title}", body=payload(cfg,task,text))
         task.update(request_hash=request_hash, binding_hash=fingerprint(cfg['channel'], cfg['dot_url']),
                     issue_hash=fingerprint(data['title'], data['body']))
         # Record everything needed to rebuild the ticket before the only write that can be lost.
         # A marker cleared by reconcile keeps the original attempt time: an Issue created
         # back then must still be found here and in any later reconcile.
-        absent = DATA/(nonce+'.absent')
-        earliest = _parse_time(started)
-        if _exists(absent):
-            earliest = min(earliest, _parse_time(load(absent).get('started')))
-        first_started = earliest.isoformat(timespec='seconds')
         save(pending, dict(id=nonce, repo=repo, started=started, first_started=first_started,
                            phase='posting', schema=SCHEMA, issue_hash=task['issue_hash'], task=task))
         try:
-            existing = _find_issues(repo, cfg['login'], _ticket_prefix(cfg, nonce),
-                                    earliest - ISSUE_LOOKBACK)
+            existing = _find_issues(repo, cfg, nonce, earliest - ISSUE_LOOKBACK)
         except Exception as exc:
             pending.unlink(missing_ok=True)
             raise BridgeError(f'创建工单前无法核对 GitHub，未派单，可以稍后重试。{exc}') from exc
@@ -699,11 +772,19 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
     return delivery(cfg, task) if direct else task
 
 
+def _save_status(task, info, *, verified):
+    """Caller holds the lock. Distinguish successive refreshes even in the same second."""
+    stamp = datetime.now(timezone.utc).isoformat(timespec='microseconds')
+    save(TASKS/(task['id']+'.json'), dict(task, **info, checked_at=stamp, verified=verified))
+
+
 def refresh(ticket):
     task = get_task(ticket)
     info = review.status(task)
     with locked():
-        save(TASKS/(ticket+'.json'), dict(task, **info, checked_at=now(), verified=True))
+        if get_task(ticket, login=task['login']) != task:
+            raise BridgeError('查询期间另一客户端已更新本机记录，本次结果已丢弃，请重新查这张工单。')
+        _save_status(task, info, verified=True)
     return info
 
 
@@ -717,16 +798,17 @@ def refresh_all():
     found = {}
     for start in range(0, len(items), 25):
         found.update(review.progress_many(items[start:start + 25]))
-    stamp = now()
+    refreshed = 0
     with locked():
         for task in items:
             info = found.get(task['id'])
-            if not info:
+            if not info or get_task(task['id'], login=task['login']) != task:
                 continue
             if task.get('blocked_by'):
                 info = dict(info, state='changed')
-            save(TASKS/(task['id']+'.json'), dict(task, **info, checked_at=stamp, verified=False))
-    return len(items)
+            _save_status(task, info, verified=False)
+            refreshed += 1
+    return refreshed
 
 
 def checkout(ticket, dest=None):

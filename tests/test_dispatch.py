@@ -328,6 +328,7 @@ class Projects(Fixture):
         # The next sync uses the recorded manifest as the three-way base.
         self.dispatch(prompt='Second task', folder=str(self.folder), include_changes=True, digest='f' * 64)
         self.assertEqual(self.calls[1]['base_files'], state['files'])
+        self.assertEqual(self.calls[1]['last_sync'], state['last_sync'])
         listing = tasks.projects()
         self.assertEqual(listing[0]['branch'], 'projects/web')
         self.assertEqual(listing[0]['files'], 1)
@@ -351,9 +352,34 @@ class Projects(Fixture):
 
     def test_project_sync_flags_do_not_bypass_dedupe(self):
         first = self.dispatch(folder=str(self.folder), include_changes=True, digest='e' * 64,
-                              overwrite_remote=True, allow_foreign_origin=True)
+                              overwrite_remote=True, conflict_token='a' * 64, allow_foreign_origin=True)
+        self.assertEqual(self.calls[0]['conflict_token'], 'a' * 64)
         again = self.dispatch(folder=str(self.folder), include_changes=True, digest='e' * 64)
         self.assertEqual((again['action'], again['id']), ('check_existing', first['id']))
+        self.assertEqual(len(self.created), 1)
+
+    def test_overwrite_needs_complete_confirmation_before_sync(self):
+        args = dict(folder=str(self.folder), include_changes=True, digest='e' * 64)
+        for flags in (dict(overwrite_remote=True), dict(conflict_token='a' * 64),
+                      dict(overwrite_remote=True, conflict_token='wrong')):
+            with self.subTest(flags=flags), self.assertRaises(BridgeError):
+                self.dispatch(**args, **flags)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.created, [])
+        self.assertEqual(list(self.root.glob('*.pending')), [])
+
+    def test_cli_forwards_confirmation_and_checks_last_sync(self):
+        args = ['dispatch', '--repo', 'User/private', '--project', 'web', '--folder', str(self.folder),
+                '--digest', 'e' * 64, '--overwrite-remote', '--conflict-token', 'b' * 64]
+        cli.execute(cli.parser().parse_args([*args, '--prompt', 'First']))
+        self.assertEqual(self.calls[0]['conflict_token'], 'b' * 64)
+        record = tasks._project_file('web')
+        damaged = tasks.load(record)
+        del damaged['last_sync']
+        tasks.save(record, damaged)
+        with self.assertRaises(BridgeError):
+            cli.execute(cli.parser().parse_args([*args, '--prompt', 'Second']))
+        self.assertEqual(len(self.calls), 1)
         self.assertEqual(len(self.created), 1)
 
 
@@ -437,6 +463,63 @@ class Polish(Fixture):
     def test_unknown_live_state_is_reported_as_unknown(self):
         self.plain()
         self.assertEqual(self.plain()['state'], 'unknown')
+
+    def test_batch_merge_needs_verified_lineage_before_redispatch(self):
+        first = self.plain()
+        ticket = first['id']
+        with patch.object(review, 'progress_many', return_value={ticket: dict(state='merged')}):
+            self.invoke('list', '--refresh')
+        self.assertIs(tasks.get_task(ticket)['verified'], False)
+        self.assertEqual(self.plain()['state'], 'unknown')  # Cannot verify while offline.
+        self.live.side_effect = None
+        self.live.return_value = dict(state='changed', blocked_by='lineage')
+        self.assertEqual(self.plain()['state'], 'changed')
+        self.assertEqual(len(self.created), 1)
+        self.live.return_value = dict(state='merged', blocked_by=None)
+        self.assertNotEqual(self.plain()['id'], ticket)
+
+    def test_slow_list_does_not_replace_a_newer_verified_status(self):
+        ticket = self.plain()['id']
+        self.live.side_effect = None
+        self.live.return_value = dict(state='changed', blocked_by='lineage', pr_number=101)
+        def progress(items):
+            tasks.refresh(ticket)  # Another client finished after the batch read its snapshot.
+            return {ticket: dict(state='open', pr_number=99)}
+        with patch.object(review, 'progress_many', side_effect=progress):
+            result = self.invoke('list', '--refresh')
+        record = tasks.get_task(ticket)
+        self.assertEqual(result['refreshed'], 0)
+        self.assertEqual((record['state'], record['blocked_by'], record['pr_number']),
+                         ('changed', 'lineage', 101))
+        self.assertIs(record['verified'], True)
+
+    def test_slow_status_does_not_overwrite_a_newer_result(self):
+        ticket = self.plain()['id']
+        def racing_status(task):
+            with patch.object(review, 'status', return_value=dict(state='changed', blocked_by='lineage')):
+                tasks.refresh(ticket)
+            return dict(state='open', blocked_by=None)
+        self.live.side_effect = racing_status
+        with self.assertRaisesRegex(BridgeError, '已更新'):
+            tasks.refresh(ticket)
+        self.assertEqual(tasks.get_task(ticket)['blocked_by'], 'lineage')
+
+    def test_chain_longer_than_64_still_deduplicates(self):
+        self.live.side_effect = None
+        self.live.return_value = dict(state='merged', blocked_by=None)
+        tickets = [self.plain()['id'] for _ in range(66)]
+        self.assertEqual(len(set(tickets)), 66)
+        self.assertEqual(self.live.call_count, 65)
+        self.live.return_value = dict(state='working', blocked_by=None)
+        self.assertEqual(self.plain()['id'], tickets[-1])
+        self.assertEqual(len(self.created), 66)
+
+    def test_bad_chain_cycle_cannot_post_another_issue(self):
+        ticket = self.plain()['id']
+        request_hash = tasks.get_task(ticket)['request_hash']
+        with patch.object(tasks, 'fingerprint', return_value=request_hash), self.assertRaises(BridgeError):
+            self.plain(fresh=True)
+        self.assertEqual(len(self.created), 1)
 
     def test_refresh_keeps_blocked_tickets_and_batches_requests(self):
         ids = [tasks.send(repo='User/private', prompt=f'Task {n}', direct=True)['id'] for n in range(27)]

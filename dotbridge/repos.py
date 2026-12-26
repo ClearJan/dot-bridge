@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -182,11 +183,9 @@ def _publish(staging: Path, repo: str, branch: str, new: bool) -> tuple[str, str
 
     # Index only copied files, then overlay them on the original remote tree.
     git("add", "--force", "--all", "--", ".")
-    if parent:
-        additions = git("ls-files", "-sz", strip=False)
-        git("read-tree", parent[1])
-        git("update-index", "-z", "--index-info", input=additions)
-    tree = git("write-tree")
+    additions = _entries(git("ls-files", "-sz", strip=False), tree=False)
+    tip = parent[1] if parent else None
+    tree = _write_overlay(git, tip, _read_tree(git, tip) if tip else {}, additions)
     if parent and tree == git("rev-parse", parent[1] + "^{tree}"):
         return branch, parent[1]
     sha = git("-c", "user.name=Dot Bridge", "-c", "user.email=dot-bridge@example.invalid",
@@ -222,22 +221,50 @@ def _foreign_origin(root: Path, login: str) -> bool:
 
 
 def _entries(text: str, *, tree: bool) -> dict:
-    """Parse `ls-files -sz` or `ls-tree -rz` into {path: 'mode sha'} for regular blobs."""
+    """Retain every entry, including directories, symlinks and submodules."""
     found = {}
     for line in text.split("\0"):
         if not line:
             continue
         meta, path = line.split("\t", 1)
         parts = meta.split()
-        if tree:
-            mode, kind, sha = parts
-            if kind != "blob":
-                continue
-        else:
-            mode, sha = parts[0], parts[1]
-        if mode in ("100644", "100755"):
-            found[path] = f"{mode} {sha}"
+        mode, sha = parts[0], parts[2 if tree else 1]
+        if path in found or "\ufffd" in path or "\n" in path:
+            raise BridgeError("Git 文件路径无法无损核对，已停止同步。")
+        if not tree and mode not in ("100644", "100755"):
+            raise BridgeError("快照中有非普通文件，已停止同步。")
+        # A directory's ID changes when we edit a child. Verify the children
+        # individually and keep its path so even empty directories are guarded.
+        found[path] = mode if mode == "040000" else f"{mode} {sha}"
     return found
+
+
+def _read_tree(git, revision: str) -> dict:
+    return _entries(git("ls-tree", "-rtz", revision, strip=False), tree=True)
+
+
+def _write_overlay(git, tip: str | None, remote: dict, additions: dict) -> str:
+    """Build and independently verify the exact tree before any network write."""
+    expected = remote.copy()
+    rows = []
+    for path, entry in additions.items():
+        if path in remote and not remote[path].startswith(("100644 ", "100755 ")):
+            raise BridgeError(f"路径冲突：{path!r} 会替换远端目录、符号链接或子模块。请先改名。")
+        parent = path.rpartition("/")[0]
+        while parent:
+            if expected.setdefault(parent, "040000") != "040000":
+                raise BridgeError(f"路径冲突：{path!r} 需要用目录替换远端的 {parent!r}。请先改名。")
+            parent = parent.rpartition("/")[0]
+        expected[path] = entry
+        rows.append(f"{entry} 0\t{path}")
+    if tip:
+        git("read-tree", tip)
+        if rows:
+            git("update-index", "-z", "--index-info", input="\0".join(rows) + "\0")
+    tree = git("write-tree")
+    if _read_tree(git, tree) != expected:
+        raise BridgeError("生成的文件树与预期不符，存在意外删除或覆盖的风险，尚未上传。")
+    return tree
 
 
 def merge_overlay(local: dict, base: dict, remote: dict) -> tuple[list, list]:
@@ -259,16 +286,49 @@ def merge_overlay(local: dict, base: dict, remote: dict) -> tuple[list, list]:
     return take, conflicts
 
 
-def prepare_project(repo: str, slug: str, *, login: str, folder: str | None = None,
-                    expected_digest: str | None = None, base_files: dict | None = None,
-                    overwrite_remote: bool = False, allow_foreign_origin: bool = False) -> dict:
-    """Use one orphan branch per project inside the fixed private repository."""
-    repo = validate_repo(repo)
-    branch = project_branch(slug)
+def _confirm_overlay(repo, branch, tip, digest, take, conflicts, adopt, overwrite_remote, conflict_token):
+    """Each approval is specific to one inspected remote commit and local plan."""
+    if not conflicts and not adopt:
+        if overwrite_remote or conflict_token is not None:
+            raise BridgeError("当前无需覆盖确认。请去掉覆盖参数，重新核对项目和预览。")
+        return
+    plan = ["project-sync-v1", repo.casefold(), branch, tip, digest, take, conflicts, adopt]
+    token = hashlib.sha256(json.dumps(plan).encode()).hexdigest()
+    if overwrite_remote and conflict_token == token:
+        return
+    if overwrite_remote or conflict_token is not None:
+        raise BridgeError("覆盖确认缺失或已失效。请去掉覆盖参数，重新核对本机预览与远端冲突。尚未上传。")
+    reason = ""
+    if adopt:
+        reason = ("远端已有同名项目，本机没有同步记录。若是另一个项目，请换项目名。"
+                  "确认属于同一项目才可接入。")
+    if take:
+        reason += f"将同步以下无冲突路径 {json.dumps(take, ensure_ascii=False)}。"
+    if conflicts:
+        reason += f"将覆盖以下冲突路径 {json.dumps(conflicts, ensure_ascii=False)}。"
+    raise BridgeError(f"目标 {repo} 的 {branch} 分支，提交 {tip}。{reason}尚未上传。"
+                      "可先在本机合并并重新预览。仅在本人确认当前清单后才加 "
+                      f"--overwrite-remote --conflict-token {token}")
+
+
+def _project_default(repo: str, branch: str) -> str:
     info = private_repo(repo)
     if info.get("archived") or info.get("disabled") or not (info.get("permissions") or {}).get("push"):
         raise BridgeError("请选择有写权限且未归档的私有仓库。")
     default = info.get("default_branch") or "main"
+    if branch == default:
+        raise BridgeError("项目分支与仓库默认分支相同，请换一个项目名。")
+    return default
+
+
+def prepare_project(repo: str, slug: str, *, login: str, folder: str | None = None,
+                    expected_digest: str | None = None, base_files: dict | None = None,
+                    overwrite_remote: bool = False, allow_foreign_origin: bool = False,
+                    conflict_token: str | None = None, last_sync: str | None = None) -> dict:
+    """Use one orphan branch per project inside the fixed private repository."""
+    repo = validate_repo(repo)
+    branch = project_branch(slug)
+    default = _project_default(repo, branch)
     meta = {"repo": repo, "base": branch, "default_branch": default, "created": False,
             "project": slug}
     url = f"https://github.com/{repo}.git"
@@ -279,10 +339,23 @@ def prepare_project(repo: str, slug: str, *, login: str, folder: str | None = No
         tip = listed.split()[0] if listed else None
         if tip and not re.fullmatch(r"[0-9a-f]{40}", tip):
             raise BridgeError("GitHub 未返回可验证的项目分支。")
+        if not tip and (base_files is not None or last_sync is not None):
+            raise BridgeError("已同步的项目分支已消失。请在 GitHub 核对，不会自动重建。")
+        if last_sync is not None and last_sync != tip:
+            if not isinstance(last_sync, str) or not re.fullmatch(r"[0-9a-f]{40}", last_sync):
+                raise BridgeError("无法核实上次同步的提交，已停止同步。")
+            relation = api(f"repos/{repo}/compare/{last_sync}...{tip}?per_page=1")
+            if (not isinstance(relation, dict) or relation.get("status") != "ahead"
+                    or (relation.get("merge_base_commit") or {}).get("sha") != last_sync):
+                raise BridgeError("项目分支历史已改写，未包含上次同步的提交，请在 GitHub 核对。")
         if folder is None:
+            if overwrite_remote or conflict_token is not None:
+                raise BridgeError("覆盖确认只用于同步项目文件夹。")
             if not tip:
                 raise BridgeError(f"项目 {slug} 还没有同步过，请先预览并同步本机文件夹。")
-            return dict(meta, sha=_head(repo, branch), project_files=None)
+            if _head(repo, branch) != tip:
+                raise BridgeError("项目分支在读取时发生变化，请稍后重试。")
+            return dict(meta, sha=tip, project_files=None)
         source = _folder(folder)
         if _foreign_origin(source, login) and not allow_foreign_origin:
             raise BridgeError("这个文件夹的 origin 不属于本人 GitHub 账号（可能是组织或他人的代码）。"
@@ -299,37 +372,38 @@ def prepare_project(repo: str, slug: str, *, login: str, folder: str | None = No
         git("add", "--force", "--all", "--", ".")
         listing = git("ls-files", "-sz", strip=False)
         local = _entries(listing, tree=False)
-        parent, overwritten = [], []
+        remote = {}
         if tip:
             git("fetch", "--no-tags", "--depth=1", url, "refs/heads/" + branch, timeout=300)
             if git("rev-parse", "--verify", "FETCH_HEAD^{commit}") != tip:
                 raise BridgeError("项目分支在读取时发生变化，请稍后重试。")
-            remote = _entries(git("ls-tree", "-r", "-z", tip, strip=False), tree=True)
-            take, conflicts = merge_overlay(local, base_files or {}, remote)
-            if conflicts and not overwrite_remote:
-                shown = "、".join(conflicts[:20]) + (" 等" if len(conflicts) > 20 else "")
-                raise BridgeError(f"这些文件在本机和 GitHub 项目分支上都被改过：{shown}。尚未上传。"
-                                  "请先取回 Dot 的修改并在本机合并，重新预览后加 --overwrite-remote 上传合并结果；"
-                                  "或者确认直接用本机版本覆盖。两种情况都需要 --overwrite-remote。")
-            if overwrite_remote:
-                take, overwritten = sorted(take + conflicts), conflicts
-            rows = [f"{local[p]} 0\t{p}" for p in take]
-            git("read-tree", tip)
-            if rows:
-                git("update-index", "-z", "--index-info", input="\0".join(rows) + "\0")
-            parent = ["-p", tip]
-        tree = git("write-tree")
+            remote = _read_tree(git, tip)
+        take, conflicts = merge_overlay(local, base_files or {}, remote)
+        additions = {p: local[p] for p in sorted(take + conflicts)}
+        tree = _write_overlay(git, tip, remote, additions)
+        adopt = (tip is not None and base_files is None and
+                 local != {p: value for p, value in remote.items() if value != "040000"})
+        _confirm_overlay(repo, branch, tip, snapshot["digest"], take, conflicts, adopt,
+                         overwrite_remote, conflict_token)
         if tip and tree == git("rev-parse", tip + "^{tree}"):
-            return dict(meta, sha=tip, project_files=local, overwritten=overwritten)
+            if _head(repo, branch) != tip:
+                raise BridgeError("项目分支在读取时发生变化，请稍后重试。")
+            return dict(meta, sha=tip, project_files=local, overwritten=[])
+        parent = ["-p", tip] if tip else []
         sha = git("-c", "user.name=Dot Bridge", "-c", "user.email=dot-bridge@example.invalid",
                   "commit-tree", tree, *parent, "-m", f"Sync project {slug}")
-        private_repo(repo)
-        # Never force: a concurrent change to the project branch rejects this push.
+        # The lease supplies an exact compare-and-swap, even on creation (empty
+        # expected ref). Only a direct child of that ref, or a new root, may go out.
+        expected = [tree, tip] if tip else [tree]
+        if git("show", "-s", "--format=%T %P", sha).split() != expected:
+            raise BridgeError("项目提交的文件树或父提交不符，已停止上传。")
+        _project_default(repo, branch)
+        ref = "refs/heads/" + branch
         git("-c", "http.followRedirects=false", "push", "--no-follow-tags",
-            url, f"{sha}:refs/heads/{branch}", timeout=300)
+            f"--force-with-lease={ref}:{tip or ''}", url, f"{sha}:{ref}", timeout=300)
         if _head(repo, branch, fresh=True) != sha:
             raise BridgeError(f"远端项目分支 {branch} 与快照不一致，任务未派发。")
-        return dict(meta, sha=sha, project_files=local, overwritten=overwritten)
+        return dict(meta, sha=sha, project_files=local, overwritten=conflicts)
 
 
 def prepare(repo: str, *, create: bool = False, folder: str | None = None,

@@ -105,7 +105,7 @@ class ReviewTests(unittest.TestCase):
         start, merged_tip = self.task["sha"], "e" * 40
         pr = self._pr()
         self.project["base"]["target"]["oid"] = merged_tip
-        pr["baseRefOid"] = merged_tip  # GitHub moves an open PR's base with the branch.
+        pr["baseRefOid"] = merged_tip
         self.compares[f"{start}...{merged_tip}"] = {"status": "ahead"}
         self.compares[f"{merged_tip}...{pr['headRefOid']}"] = {
             "merge_base_commit": {"sha": start}, "files": [{"filename": "app.py"}]}
@@ -142,18 +142,72 @@ class ReviewTests(unittest.TestCase):
         start, tip = self.task["sha"], "e" * 40
         pr = self._pr()
         self.project["base"]["target"]["oid"] = tip
-        pr["baseRefOid"] = tip
         self.compares[f"{start}...{tip}"] = {"status": "ahead"}
         self.compares[f"{start}...{pr['headRefOid']}"] = {
             "merge_base_commit": {"sha": start},
             "files": [{"filename": "other-task.py"}, {"filename": "app.py"}]}
         self.compares[f"{tip}...{pr['headRefOid']}"] = {
             "merge_base_commit": {"sha": tip}, "files": [{"filename": "app.py"}]}
+        # The PR's baseRefOid may still name the old commit after a rebase.
+        for reported in (tip, start, "c" * 40, None):
+            with self.subTest(baseRefOid=reported):
+                pr["baseRefOid"] = reported
+                result = review.status(self.task)
+                self.assertEqual(result["state"], "open")
+                self.assertEqual(result["warnings"], ["base_advanced", "rebased_onto_newer_base"])
+                self.assertEqual(result["files"], ["app.py"])
+                self.assertTrue(result["files_complete"])
+                self.assertEqual(result["diff_base"], tip)
+                review.diff(self.task)
+                self.assertEqual(self.gh.call_args.args[0][1],
+                                 f"repos/Team/test/compare/{tip}...{pr['headRefOid']}")
+
+    def test_unverified_comparison_never_falls_back_to_dispatch_commit(self):
+        pr = self._pr()
+        start, tip, head = self.task["sha"], "e" * 40, pr["headRefOid"]
+        self.project["base"]["target"]["oid"] = tip
+        self.compares[f"{start}...{tip}"] = {"status": "ahead"}
+        for comparison in ({}, {"merge_base_commit": {"sha": head}, "files": []},
+                           {"merge_base_commit": {"sha": tip}, "files": [{}]},
+                           {"merge_base_commit": {"sha": tip},
+                            "files": [{"filename": "extra.py"}, {"filename": "app.py"}]}):
+            with self.subTest(comparison=comparison):
+                self.compares[f"{tip}...{head}"] = comparison
+                result = review.status(self.task)
+                self.assertEqual((result["state"], result["blocked_by"]), ("changed", "diff_unverified"))
+                self.assertIsNone(result["diff_base"])
+                self.assertEqual(result["files"], [])
+                self.assertFalse(result["files_complete"])
+                self.assertRaises(review.BridgeError, review.diff, self.task)
+                self.assertRaises(review.BridgeError, review.checkout, self.task, "unused")
+        self.gh.assert_not_called()
+
+    def test_file_list_cap_warns_but_preserves_verified_diff(self):
+        self._pr()["changedFiles"] = 301
+        self.compare["files"] = [{"filename": str(i)} for i in range(300)]
         result = review.status(self.task)
         self.assertEqual(result["state"], "open")
-        self.assertEqual(result["warnings"], ["base_advanced", "rebased_onto_newer_base"])
-        self.assertEqual(result["files"], ["app.py"])
-        self.assertEqual(result["diff_base"], tip)
+        self.assertFalse(result["files_complete"])
+        self.assertEqual(result["warnings"], ["files_truncated"])
+        self.assertEqual(review.diff(self.task), "+example\n")
+
+    def test_finished_pr_uses_historical_base_even_after_branch_deletion(self):
+        pr = self._pr()
+        self.project.update(head=None, base=None)
+        for state in ("MERGED", "CLOSED"):
+            with self.subTest(state=state):
+                pr.update(state=state, baseRefOid=self.task["sha"])
+                self.assertEqual(review.status(self.task)["state"], state.lower())
+                self.assertEqual(review.diff(self.task), "+example\n")
+                for unavailable in (None, pr["headRefOid"]):
+                    pr["baseRefOid"] = unavailable
+                    result = review.status(self.task)
+                    self.assertEqual(result["state"], state.lower())
+                    self.assertIsNone(result["blocked_by"])
+                    self.assertIsNone(result["diff_base"])
+                    self.assertFalse(result["files_complete"])
+                    self.assertIn("无法核实", result["message"])
+                    self.assertRaises(review.BridgeError, review.diff, self.task)
 
     def test_batched_progress_uses_one_request(self):
         tasks = [dict(self.task, id=f"job{n}", issue=n + 2, branch=f"dot/job{n}") for n in range(3)]

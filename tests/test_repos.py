@@ -1,11 +1,12 @@
 """Exercise snapshot transport against a temporary bare repository. No real auth."""
 
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from dotbridge import repos
+from dotbridge import cli, repos, tasks
 from dotbridge.common import BridgeError, run
 
 
@@ -19,6 +20,67 @@ def git(root, *args):
 
 
 class Snapshots(unittest.TestCase):
+    def test_dispatch_conflicts_neither_post_an_issue_nor_advance_local_state(self):
+        """Run the CLI through its real local state and Git transport, faking only GitHub."""
+        home = self.work / 'profile'
+        branch = 'projects/web'
+        issues = []
+
+        def api(path, method='GET', data=None):
+            if method == 'GET' and path.startswith('repos/' + NAME + '/issues?creator='):
+                return issues.copy()
+            self.assertEqual((path, method), ('repos/' + NAME + '/issues', 'POST'))
+            issues.append(dict(data, number=len(issues) + 1, user={'login': 'Alice'}))
+            return issues[-1]
+
+        def invoke(*args):
+            return cli.execute(cli.parser().parse_args(args))
+
+        def dispatch(prompt, *flags):
+            digest = invoke('preview', str(self.source))['digest']
+            return invoke('dispatch', '--project', 'web', '--folder', str(self.source),
+                          '--digest', digest, '--prompt', prompt, *flags)
+
+        self.info['has_issues'] = True
+        with patch.multiple(tasks, DATA=home, PROFILE=home/'profile.json', TASKS=home/'tasks',
+                            account=lambda: 'Alice', api=api):
+            tasks.configure('https://chatgpt.com/dots/demo', repo=NAME)
+            for name in ('a.py', 'b.py'):
+                (self.source / name).write_text('start')
+            first = dispatch('Initial task')
+            self.assertEqual(first['action'], 'notify_once')
+            state = tasks._project_file('web')
+            before = state.read_bytes()
+            self.remote_edit(branch, 'src/keep.py', 'remote')
+            (self.source / 'src').write_text('file')
+            with self.assertRaisesRegex(BridgeError, '路径冲突'):
+                dispatch('Next task')
+            (self.source / 'src').unlink()
+            self.remote_edit(branch, 'a.py', 'one')
+            for name in ('a.py', 'b.py'):
+                (self.source / name).write_text('local')
+
+            def confirmation():
+                with self.assertRaises(BridgeError) as error:
+                    dispatch('Next task')
+                return re.search(r'--conflict-token ([a-f0-9]{64})', str(error.exception)).group(1)
+
+            token = confirmation()
+            latest = self.remote_edit(branch, 'b.py', 'two')
+            with self.assertRaisesRegex(BridgeError, '失效'):
+                dispatch('Next task', '--overwrite-remote', '--conflict-token', token)
+            self.assertEqual(git(self.server, 'rev-parse', branch), latest)
+            self.assertEqual(state.read_bytes(), before)
+            self.assertEqual(list(home.glob('*.pending')), [])
+            self.assertEqual((len(issues), len(self.pushed)), (1, 1))
+            second = dispatch('Next task', '--overwrite-remote', '--conflict-token', confirmation())
+            self.assertEqual((len(issues), len(self.pushed)), (2, 2))
+            task = tasks.get_task(second['id'])
+            self.assertEqual(task['overwritten'], ['a.py', 'b.py'])
+            self.assertEqual(task['sha'], tasks.load(state)['last_sync'])
+            self.assertEqual(git(self.server, 'show', branch + ':src/keep.py'), 'remote')
+            self.assertEqual(git(self.server, 'rev-parse', branch + '^'), latest)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -53,6 +115,14 @@ class Snapshots(unittest.TestCase):
         if path.startswith(prefix):
             sha = git(self.server, 'rev-parse', '--verify', 'refs/heads/' + path[len(prefix):])
             return {'object': {'sha': sha}}
+        if path.startswith('repos/' + NAME + '/compare/'):
+            base, head = path.split('/compare/')[1].split('?')[0].split('...')
+            try:
+                common = git(self.server, 'merge-base', base, head)
+            except BridgeError:
+                common = None
+            return {'status': 'ahead' if common == base else 'diverged',
+                    'merge_base_commit': {'sha': common}}
         raise AssertionError('unexpected API call ' + path)
 
     def _transport(self, argv, **kwargs):
@@ -177,6 +247,17 @@ class Snapshots(unittest.TestCase):
         self.assertEqual((result['base'], result['sha']), ('trunk', initial))
         self.assertFalse(self.pushed)
 
+    def test_legacy_snapshot_also_blocks_directory_replacing_a_file(self):
+        initial = self.seed()
+        git(self.source, 'init', '-q')
+        git(self.source, 'remote', 'add', 'origin', URL)
+        (self.source / 'README.md').mkdir()
+        (self.source / 'README.md/details').write_text('local')
+        with self.assertRaisesRegex(BridgeError, '路径冲突'):
+            repos.prepare(NAME, folder=str(self.source), include_changes=True)
+        self.assertFalse(self.pushed)
+        self.assertEqual(git(self.server, 'rev-parse', 'trunk'), initial)
+
     def test_remote_selection_does_not_read_source_or_push(self):
         initial = self.seed()
         ret = repos.prepare(NAME, folder='/no/local/repo')
@@ -228,6 +309,7 @@ class Snapshots(unittest.TestCase):
     def remote_edit(self, branch, name, content):
         tmp = self.work / ('edit-' + str(len(list(self.work.iterdir()))))
         git(self.work, 'clone', '-q', '-b', branch, str(self.server), str(tmp))
+        (tmp / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp / name).write_text(content)
         git(tmp, 'add', '.')
         git(tmp, 'commit', '-qm', 'dot change')
@@ -238,6 +320,18 @@ class Snapshots(unittest.TestCase):
         digest = repos.preview(str(self.source))['digest']
         return repos.prepare_project(NAME, 'web', login='Alice', folder=str(self.source),
                                      expected_digest=digest, base_files=base, **options)
+
+    def conflict(self, base, *paths):
+        pushes = len(self.pushed)
+        with self.assertRaises(BridgeError) as stopped:
+            self.sync(base)
+        self.assertEqual(len(self.pushed), pushes)
+        message = str(stopped.exception)
+        for path in paths:
+            self.assertIn(path, message)
+        token = re.search(r'--overwrite-remote --conflict-token ([a-f0-9]{64})', message)
+        self.assertIsNotNone(token, message)
+        return token.group(1)
 
     def test_project_branch_is_orphan_and_isolated_from_default(self):
         initial = self.seed()
@@ -280,13 +374,193 @@ class Snapshots(unittest.TestCase):
         first = self.sync()
         self.remote_edit('projects/web', 'app.py', 'dot fixed')
         (self.source / 'app.py').write_text('local edit')
-        pushes = len(self.pushed)
-        with self.assertRaisesRegex(BridgeError, 'app.py'):
-            self.sync(first['project_files'])
-        self.assertEqual(len(self.pushed), pushes)
-        forced = self.sync(first['project_files'], overwrite_remote=True)
+        base = first['project_files']
+        token = self.conflict(base, 'app.py')
+        with self.assertRaises(BridgeError):
+            self.sync(base, overwrite_remote=True)
+        with self.assertRaises(BridgeError):
+            self.sync(base, conflict_token=token)
+        forced = self.sync(base, overwrite_remote=True, conflict_token=token)
         self.assertEqual(forced['overwritten'], ['app.py'])
         self.assertEqual(git(self.server, 'show', forced['sha'] + ':app.py'), 'local edit')
+
+    def test_local_file_cannot_replace_remote_directory(self):
+        (self.source / 'base').write_text('base')
+        base = self.sync()['project_files']
+        remote = self.remote_edit('projects/web', 'src/lib/main.py', 'dot')
+        (self.source / 'src').write_text('file')
+        self.assert_structural_conflict(base, remote)
+
+    def test_local_directory_cannot_replace_remote_file(self):
+        (self.source / 'base').write_text('base')
+        base = self.sync()['project_files']
+        remote = self.remote_edit('projects/web', 'src', 'dot')
+        (self.source / 'src/lib').mkdir(parents=True)
+        (self.source / 'src/lib/main.py').write_text('local')
+        self.assert_structural_conflict(base, remote)
+
+    def assert_structural_conflict(self, base, remote):
+        pushes = len(self.pushed)
+        for options in ({}, dict(overwrite_remote=True, conflict_token='a' * 64)):
+            with self.assertRaisesRegex(BridgeError, '路径冲突'):
+                self.sync(base, **options)
+        self.assertEqual(len(self.pushed), pushes)
+        self.assertEqual(git(self.server, 'rev-parse', 'projects/web'), remote)
+
+    def test_remote_symlink_and_gitlink_are_preserved_and_never_overwritten(self):
+        (self.source / 'base').write_text('base')
+        first = self.sync()
+        tmp = self.work / 'remote'
+        git(self.work, 'clone', '-q', '-b', 'projects/web', str(self.server), str(tmp))
+        (tmp / 'link').symlink_to('base')
+        git(tmp, 'add', 'link')
+        git(tmp, 'update-index', '--add', '--cacheinfo', '160000', first['sha'], 'submodule')
+        git(tmp, 'commit', '-qm', 'link and gitlink')
+        git(tmp, 'push', '-q', 'origin', 'projects/web')
+        (self.source / 'other').write_text('unrelated')
+        result = self.sync(first['project_files'])
+        for name, mode in [('link', '120000'), ('submodule', '160000')]:
+            with self.subTest(path=name):
+                self.assertTrue(git(self.server, 'ls-tree', result['sha'], name).startswith(mode))
+                (self.source / name).write_text('local')
+                self.assert_structural_conflict(result['project_files'], result['sha'])
+                (self.source / name).unlink()
+
+    def test_approved_conflict_does_not_cover_a_later_remote_edit(self):
+        for path in ('a.py', 'b.py'):
+            (self.source / path).write_text('v1')
+        base = self.sync()['project_files']
+        for path in ('a.py', 'b.py'):
+            (self.source / path).write_text('local')
+        self.remote_edit('projects/web', 'a.py', 'dot')
+        token = self.conflict(base, 'a.py')
+        remote = self.remote_edit('projects/web', 'b.py', 'late edit')
+        with self.assertRaises(BridgeError):
+            self.sync(base, overwrite_remote=True, conflict_token=token)
+        self.assertEqual(git(self.server, 'rev-parse', 'projects/web'), remote)
+        new_token = self.conflict(base, 'a.py', 'b.py')
+        self.assertNotEqual(token, new_token)
+        result = self.sync(base, overwrite_remote=True, conflict_token=new_token)
+        self.assertEqual(result['overwritten'], ['a.py', 'b.py'])
+
+    def test_token_expires_when_tip_changes_even_if_conflict_list_does_not(self):
+        (self.source / 'a.py').write_text('base')
+        base = self.sync()['project_files']
+        (self.source / 'a.py').write_text('local')
+        self.remote_edit('projects/web', 'a.py', 'dot')
+        token = self.conflict(base, 'a.py')
+        for path, content in [('b.py', 'late'), ('a.py', 'base')]:
+            remote = self.remote_edit('projects/web', path, content)
+            with self.assertRaises(BridgeError):
+                self.sync(base, overwrite_remote=True, conflict_token=token)
+            self.assertEqual(git(self.server, 'rev-parse', 'projects/web'), remote)
+
+    def test_confirmation_binds_the_target_and_full_plan(self):
+        conflicts = [f'file{n}.txt' for n in range(25)]
+        plan = [NAME, 'projects/web', 'a' * 40, 'b' * 64, ['local'], conflicts, False]
+        with self.assertRaises(BridgeError) as stopped:
+            repos._confirm_overlay(*plan, False, None)
+        message = str(stopped.exception)
+        for path in conflicts:
+            self.assertIn(path, message)
+        token = message.split('--conflict-token ')[1]
+        repos._confirm_overlay(*plan, True, token)
+        for index, change in ((0, 'alice/other'), (1, 'projects/other'), (4, ['another']),
+                              (5, conflicts[:-1]), (6, True)):
+            changed = plan.copy()
+            changed[index] = change
+            with self.assertRaises(BridgeError):
+                repos._confirm_overlay(*changed, True, token)
+
+    def test_missing_project_record_cannot_mix_unrelated_projects_silently(self):
+        (self.source / 'one').write_text('one')
+        old = self.sync()
+        self.assertEqual(self.sync()['sha'], old['sha'])  # Identical copy can be adopted.
+        (self.source / 'one').unlink()
+        (self.source / 'two').write_text('two')
+        token = self.conflict(None, 'projects/web', 'two')
+        self.assertEqual(git(self.server, 'rev-parse', 'projects/web'), old['sha'])
+        adopted = self.sync(overwrite_remote=True, conflict_token=token)
+        self.assertEqual(git(self.server, 'ls-tree', '-r', '--name-only', adopted['sha']).splitlines(),
+                         ['one', 'two'])
+
+    def test_refuse_deleted_or_rewritten_project_branch(self):
+        unrelated = self.seed()
+        (self.source / 'file').write_text('first')
+        first = self.sync()
+        (self.source / 'file').write_text('second')
+        git(self.server, 'update-ref', '-d', 'refs/heads/projects/web')
+        with self.assertRaises(BridgeError):
+            self.sync(first['project_files'], last_sync=first['sha'])
+        git(self.server, 'update-ref', 'refs/heads/projects/web', unrelated)
+        with self.assertRaises(BridgeError):
+            self.sync(first['project_files'], last_sync=first['sha'])
+        self.assertEqual(git(self.server, 'rev-parse', 'projects/web'), unrelated)
+
+    def test_atomic_push_refuses_concurrent_create_and_rewind(self):
+        (self.source / 'file').write_text('first')
+        ref = 'refs/heads/projects/web'
+        old = self.seed()
+
+        def race(argv, **kwargs):
+            if 'push' in argv:
+                git(self.server, 'update-ref', ref, old)
+            return self._transport(argv, **kwargs)
+
+        with patch.object(repos, 'run', side_effect=race), self.assertRaises(BridgeError):
+            self.sync()
+        self.assertEqual(git(self.server, 'rev-parse', ref), old)
+        self.assertIn('--force-with-lease=' + ref + ':', self.pushed[-1])
+        git(self.server, 'update-ref', '-d', ref)
+        first = self.sync()
+        old = first['sha']
+        tip = self.remote_edit('projects/web', 'dot', 'new')
+        (self.source / 'file').write_text('second')
+        # A plain push could fast-forward from the stale, rewound parent.
+        with patch.object(repos, 'run', side_effect=race), self.assertRaises(BridgeError):
+            self.sync(first['project_files'], last_sync=old)
+        self.assertEqual(git(self.server, 'rev-parse', ref), old)
+        self.assertIn('--force-with-lease=' + ref + ':' + tip, self.pushed[-1])
+        self.assertNotIn('--force', self.pushed[-1])
+
+    def test_lease_cannot_push_a_non_fast_forward_commit(self):
+        (self.source / 'file').write_text('first')
+        first = self.sync()
+        (self.source / 'file').write_text('second')
+
+        def drop_parent(argv, **kwargs):
+            if 'commit-tree' in argv:
+                at = argv.index('-p')
+                argv = argv[:at] + argv[at + 2:]
+            return self._transport(argv, **kwargs)
+
+        with patch.object(repos, 'run', side_effect=drop_parent), self.assertRaisesRegex(BridgeError, '父提交'):
+            self.sync(first['project_files'])
+        self.assertEqual(len(self.pushed), 1)
+        self.assertEqual(git(self.server, 'rev-parse', 'projects/web'), first['sha'])
+
+    def test_stop_if_project_becomes_default_before_push(self):
+        (self.source / 'file').write_text('first')
+        changed = dict(self.info, default_branch='projects/web')
+        with patch.object(repos, 'private_repo', side_effect=[self.info, changed]):
+            with self.assertRaisesRegex(BridgeError, '默认分支'):
+                self.sync()
+        self.assertFalse(self.pushed)
+
+    def test_unexpected_index_removal_stops_before_push(self):
+        (self.source / 'base').write_text('base')
+        first = self.sync()
+        (self.source / 'other').write_text('local')
+
+        def remove(argv, **kwargs):
+            if 'write-tree' in argv:
+                git(kwargs['cwd'], 'update-index', '--force-remove', 'base')
+            return self._transport(argv, **kwargs)
+
+        with patch.object(repos, 'run', side_effect=remove), self.assertRaises(BridgeError):
+            self.sync(first['project_files'])
+        self.assertEqual(len(self.pushed), 1)
+        self.assertEqual(git(self.server, 'rev-parse', 'projects/web'), first['sha'])
 
     def test_unknown_history_treats_differences_as_conflicts(self):
         (self.source / 'app.py').write_text('v1')
@@ -334,12 +608,13 @@ class Snapshots(unittest.TestCase):
         first = self.sync()
         self.remote_edit('projects/web', 'app.py', 'dot fixed')
         (self.source / 'app.py').write_text('local edit')
-        with self.assertRaisesRegex(BridgeError, 'overwrite-remote'):
-            self.sync(first['project_files'])
+        old = self.conflict(first['project_files'], 'app.py')
         (self.source / 'app.py').write_text('dot fixed + local edit')  # merged by hand
         with self.assertRaises(BridgeError):
-            self.sync(first['project_files'])
-        merged = self.sync(first['project_files'], overwrite_remote=True)
+            self.sync(first['project_files'], overwrite_remote=True, conflict_token=old)
+        token = self.conflict(first['project_files'], 'app.py')
+        self.assertNotEqual(old, token)
+        merged = self.sync(first['project_files'], overwrite_remote=True, conflict_token=token)
         self.assertEqual(git(self.server, 'show', merged['sha'] + ':app.py'), 'dot fixed + local edit')
         self.assertEqual(self.sync(merged['project_files'])['sha'], merged['sha'])
 

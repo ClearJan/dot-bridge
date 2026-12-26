@@ -32,11 +32,14 @@ query($owner:String!, $name:String!, $issue:Int!, $base:String!, $head:String!, 
 """
 
 _SHA = re.compile("[a-f0-9]{40}")
+_COMPARE_FILE_LIMIT = 300
 TERMINAL = ("merged", "closed")
 WARNINGS = {
-    "base_advanced": "目标分支在派单后有新提交，属于正常情况，差异只按本任务计算。",
+    "base_advanced": "目标分支在派单后有新提交，属于正常情况。",
     "rebased_onto_newer_base": "Dot 已把任务分支更新到较新的目标分支，差异按 PR 当前基点计算。",
+    "files_truncated": "GitHub 只返回了前 300 个文件名，请在 PR 上核对完整清单。",
 }
+_UNVERIFIED_DIFF = "无法核实 PR 的比较基点或变更清单，已暂停查看差异和取回代码，请在 GitHub 上核对。"
 
 
 def _read(task: dict) -> tuple[dict, str]:
@@ -81,6 +84,20 @@ def _compare(repo: str, base: str, head: str) -> dict:
     return result
 
 
+def _pr_changes(comparison: dict, head: str, count: int) -> tuple[str, list[str]] | None:
+    """Never present a wider lineage comparison as the PR's own changes."""
+    merge = comparison.get("merge_base_commit")
+    common = merge.get("sha") if isinstance(merge, dict) else None
+    files = comparison.get("files")
+    if (not isinstance(common, str) or not _SHA.fullmatch(common) or common == head
+            or type(count) is not int or count <= 0 or not isinstance(files, list)
+            or len(files) != min(count, _COMPARE_FILE_LIMIT)
+            or any(not isinstance(f, dict) or not isinstance(f.get("filename"), str)
+                   or not f["filename"] for f in files)):
+        return None
+    return common, [f["filename"] for f in files]
+
+
 def status(task: dict) -> dict:
     """Report progress separately from integrity.
 
@@ -117,8 +134,8 @@ def status(task: dict) -> dict:
             return blocked("head_moved", "PR 的源分支已变化或不可用，请稍后重新核对。")
 
     # The target branch only matters while work is still pending or under review.
+    tip = base.get("oid")
     if not pr or pr["state"] == "OPEN":
-        tip = base.get("oid")
         if not tip:
             return blocked("base_missing", "目标分支已被删除，请在 GitHub 核对。")
         if tip != initial:
@@ -133,27 +150,34 @@ def status(task: dict) -> dict:
         lineage = _compare(repo, initial, sha)
         if (lineage.get("merge_base_commit") or {}).get("sha") != initial:
             return blocked("lineage", "派发时的提交不是当前分支的祖先，请人工核对。")
-        result["files"] = [f["filename"] for f in lineage.get("files", [])]
-        result["diff_base"] = initial
-    if pr and sha and sha != initial:
-        # Compare against the PR's own base so other merged tasks never leak in.
-        pr_base = pr.get("baseRefOid")
-        if pr_base and pr_base != initial and _SHA.fullmatch(pr_base):
-            own = _compare(repo, pr_base, sha)
-            merge_base = (own.get("merge_base_commit") or {}).get("sha")
-            if merge_base and merge_base != sha:
-                result["files"] = [f["filename"] for f in own.get("files", [])]
+        if not pr:
+            result["files"] = [f["filename"] for f in lineage.get("files", [])]
+            result["diff_base"] = initial
+    if pr and lineage:
+        # An open PR's baseRefOid can lag the actual target after a rebase.
+        # A finished PR instead needs its historical base, even if the ref is gone.
+        pr_base = tip if pr["state"] == "OPEN" else pr.get("baseRefOid")
+        if _SHA.fullmatch(pr_base or "") and pr_base != sha:
+            own = lineage if pr_base == initial else _compare(repo, pr_base, sha)
+            changes = _pr_changes(own, sha, pr["changedFiles"])
+            if changes:
+                merge_base, result["files"] = changes
                 result["diff_base"] = pr_base
                 if merge_base != initial:
                     result["warnings"].append("rebased_onto_newer_base")
+                if pr["changedFiles"] > _COMPARE_FILE_LIMIT:
+                    result["warnings"].append("files_truncated")
     if pr:
-        result["files_complete"] = len(result["files"]) == pr["changedFiles"]
-        if pr["state"] == "MERGED":
-            return outcome("merged", "GitHub 显示 PR 已合并。")
-        if pr["state"] == "CLOSED":
-            return outcome("closed", "PR 已关闭，未合并。")
+        result["files_complete"] = bool(result["diff_base"]) and len(result["files"]) == pr["changedFiles"]
+        if pr["state"] in ("MERGED", "CLOSED"):
+            message = "GitHub 显示 PR 已合并。" if pr["state"] == "MERGED" else "PR 已关闭，未合并。"
+            if not result["diff_base"]:
+                message += _UNVERIFIED_DIFF
+            return outcome(pr["state"].lower(), message)
         if not sha or sha == initial:
             return blocked("empty_pr", "未找到可核对的 PR 变更。")
+        if not result["diff_base"]:
+            return blocked("diff_unverified", _UNVERIFIED_DIFF)
         return outcome("open", f"PR 已提交，等待审核。共修改 {pr['changedFiles']} 个文件。")
 
     if issue["state"] == "CLOSED":
@@ -233,7 +257,7 @@ def progress_many(items: list[dict]) -> dict:
 def _delivery(task):
     result = status(task)
     if (result["blocked_by"] or result["state"] not in ("open", "merged", "closed")
-            or not result["pr_number"] or not result["head_sha"]
+            or not result["pr_number"] or not result["head_sha"] or not result["diff_base"]
             or result["head_sha"] == task["sha"]):
         raise BridgeError("未找到可核对的 PR 变更。" if result["head_sha"] == task["sha"]
                           else result["message"])
@@ -243,7 +267,7 @@ def _delivery(task):
 def diff(task: dict) -> str:
     """Compare immutable commit IDs so later pushes cannot replace the diff."""
     result = _delivery(task)
-    sha, base = result["head_sha"], result["diff_base"] or task["sha"]
+    sha, base = result["head_sha"], result["diff_base"]
     endpoint = f"repos/{task['repo']}/compare/{base}...{sha}"
     return gh(["api", endpoint, "--hostname", "github.com",
                "-H", "Accept: application/vnd.github.diff"], strip=False)

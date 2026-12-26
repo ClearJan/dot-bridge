@@ -153,13 +153,13 @@ def execute(args):
         return tasks.send(repo=repo, direct=cmd == 'dispatch', create=args.new, folder=args.folder,
                           include_changes=bool(args.folder), digest=args.digest, title=args.title,
                           prompt=prompt, request_id=args.request_id, project=args.project,
-                          overwrite_remote=args.overwrite_remote,
+                          overwrite_remote=args.overwrite_remote, conflict_token=args.conflict_token,
                           allow_foreign_origin=args.allow_foreign_origin,
                           fresh=getattr(args, 'fresh', False))
     if cmd == 'list':
         refreshed = tasks.refresh_all() if args.refresh else None
         rows = [{k: t.get(k) for k in ('id', 'repo', 'project', 'issue', 'title', 'state', 'created_at',
-                                       'checked_at', 'issue_url', 'pr_url')}
+                                       'checked_at', 'verified', 'blocked_by', 'issue_url', 'pr_url')}
                 for t in tasks.history()]
         if refreshed is None:
             return rows
@@ -199,7 +199,7 @@ def parser():
     quick.add_argument('prompt', metavar='TASK', nargs='?')
     for cmd, help_text in [('dispatch', '一次建单并返回浏览器通知参数，重复请求仅返回原单'),
                            ('send', '仅建单，不返回 Dot 地址')]:
-        send = sub.add_parser(cmd, help=help_text)
+        send = sub.add_parser(cmd, help=help_text, allow_abbrev=False)
         send.add_argument('--repo', required=cmd == 'send', help='OWNER/NAME')
         send.add_argument('--new', action='store_true', help='新建当前账号下的私库')
         send.add_argument('--folder')
@@ -209,13 +209,15 @@ def parser():
         send.add_argument('--request-id')
         send.add_argument('--project', metavar='NAME', help='使用固定私库里的 projects/NAME 分支')
         send.add_argument('--overwrite-remote', action='store_true',
-                          help='同步项目时，用本机版本覆盖两边都改过的文件')
+                          help='本人核对同步清单后，与 --conflict-token 一起使用')
+        send.add_argument('--conflict-token', metavar='HASH',
+                          help='本次冲突提示中的确认值，目标提交或本机预览变化后失效')
         send.add_argument('--allow-foreign-origin', action='store_true',
                           help='允许同步 origin 不属于本人的文件夹')
         if cmd == 'dispatch':
             send.add_argument('--fresh', action='store_true', help='明确另开一单，即使同样的任务仍在进行')
     lister = sub.add_parser('list', help='当前账号的本机任务记录')
-    lister.add_argument('--refresh', action='store_true', help='用一次 GitHub 查询刷新未结束任务的进度')
+    lister.add_argument('--refresh', action='store_true', help='每批最多 25 张工单，刷新未结束任务的进度')
     sub.add_parser('projects', help='列出本机记录的项目与对应分支')
     recon = sub.add_parser('reconcile', help='核对写入结果不明的工单，不会建单')
     recon.add_argument('id')
