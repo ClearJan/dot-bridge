@@ -266,6 +266,73 @@ class ReviewTests(unittest.TestCase):
             self.assertFalse(new_dir.exists())
             self.assertNotIn("checkout", [c.args[1] for c in git.call_args_list])
 
+    def _checkout_fixture(self, paths, after_checkout=None):
+        """Create the PR in a bare Git index so even a Mac can store both names."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        server, dest = root / "source.git", root / "review"
+        server.mkdir()
+        run = review.run
+
+        def git(*args, text=""):
+            return run(["git", "-c", "core.ignorecase=false", "-c", "core.precomposeunicode=false",
+                        "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                       cwd=server, input=text, env={"GIT_ALLOW_PROTOCOL": "file"})
+
+        git("init", "--bare", "--quiet", "--template=")
+        entries = []
+        for name in paths:
+            blob = git("hash-object", "-w", "--stdin", text=name)
+            entries.append(f"100644 {blob}\t{name}\0")
+        git("update-index", "-z", "--index-info", text="".join(entries))
+        sha = git("commit-tree", git("write-tree"), "-m", "PR")
+        git("update-ref", "refs/pull/7/head", sha)
+        self.project["pullRequests"]["nodes"].clear()
+        self._pr(sha)
+
+        def local_git(command, **kwargs):
+            if "fetch" in command:
+                self.assertEqual(command[-2:], ["https://github.com/Team/test.git", "refs/pull/7/head"])
+                command[-2] = str(server)
+                kwargs["env"]["GIT_ALLOW_PROTOCOL"] = "file"
+            result = run(command, **kwargs)
+            if "checkout" in command and after_checkout:
+                after_checkout(dest)
+            return result
+        return dest, local_git
+
+    def test_checkout_refuses_ambiguous_names_before_writing_files(self):
+        for paths in [("Readme.md", "README.md"), ("App", "app/main.py"),
+                      ("Docs/a", "docs/b"), ("café", "cafe\u0301")]:
+            with self.subTest(paths=paths):
+                dest, local_git = self._checkout_fixture(paths)
+                with patch.object(review, "run", side_effect=local_git) as commands, \
+                        self.assertRaisesRegex(review.BridgeError, "路径冲突"):
+                    review.checkout(self.task, str(dest))
+                self.assertFalse(dest.exists())
+                self.assertFalse(any("checkout" in c.args[0] for c in commands.call_args_list))
+
+    def test_checkout_verifies_materialized_files_and_cleans_up_on_mismatch(self):
+        for change in [lambda p: (p / "src/app").unlink(),
+                       lambda p: (p / "src/app").write_text("unexpected content"),
+                       lambda p: (p / "extra").write_text("extra")]:
+            with self.subTest(change=change):
+                dest, local_git = self._checkout_fixture(["src/app"], change)
+                with patch.object(review, "run", side_effect=local_git), \
+                        self.assertRaisesRegex(review.BridgeError, "审核副本"):
+                    review.checkout(self.task, str(dest))
+                self.assertFalse(dest.exists())
+
+    def test_checkout_preserves_unambiguous_unicode_and_spaces(self):
+        paths = [" leading space", "文档/测试 café.txt", "other/cafe\u0301.txt"]
+        dest, local_git = self._checkout_fixture(paths)
+        with patch.object(review, "run", side_effect=local_git):
+            result = review.checkout(self.task, str(dest))
+        self.assertEqual(Path(result["path"]), dest.resolve())
+        for name in paths:
+            self.assertEqual((dest / name).read_text(), name)
+
     @unittest.skipUnless(shutil.which("git"), "git needed for integration test")
     def test_real_checkout_does_not_run_filters_hooks_or_follow_symlinks(self):
         git_run = subprocess.run

@@ -444,8 +444,53 @@ def _check_attempts(attempts, ticket, repo, login):
 def _check_created_repo(repo, login, current, attempts):
     """Do not switch to a replacement repository with the same name."""
     if (repo.split('/')[0].casefold() != login.casefold() or type(current.get('id')) is not int
-            or not attempts or any(t.get('created_repo_id') != current['id'] for t in attempts.values())):
+            or current['id'] <= 0 or not attempts
+            or any(type(t.get('created_repo_id')) is not int or t['created_repo_id'] != current['id']
+                   for t in attempts.values())):
         raise BridgeError('无法确认原私库归属，请本人核对后明确选择已有私库，未重新建库。')
+
+
+def _prepare_new(marker, repo, cfg, nonce, request_hash, **options):
+    """Bind a --new retry to the original repository and snapshot before any Issue exists."""
+    identity = dict(repo=repo.casefold(), id=nonce, request_hash=request_hash, schema=SCHEMA,
+                    binding_hash=fingerprint(cfg['channel'], cfg['dot_url']))
+    uncertain = (f'上次创建 {repo} 或导入快照的结果未确认，不会重复建库或上传。'
+                 '请本人在 GitHub 核对仓库与文件，确认后去掉 --new，明确选择已有私库。')
+    if _exists(marker):
+        saved = load(marker)
+        if (not isinstance(saved, dict) or any(saved.get(k) != v for k, v in identity.items())
+                or not isinstance(saved.get('base'), str)
+                or not re.fullmatch('[0-9a-f]{40}', str(saved.get('sha')))):
+            raise BridgeError(uncertain)
+        _check_created_repo(repo, cfg['login'], private_repo(repo), {nonce: saved})
+        meta = repos.prepare(repo)  # Read only. Never repeat creation or snapshot import.
+        if (meta['base'], meta['sha']) != (saved['base'], saved['sha']):
+            raise BridgeError('原私库起点已变化，未派单。请本人核对后明确选择已有私库。')
+        return dict(meta, created=True, created_repo_id=saved['created_repo_id'])
+
+    def checkpoint(info=None, base=None, sha=None):
+        # Record intent just before POST, then the returned repository ID. Persist
+        # the exact commit before a push, since even a failed push may have landed.
+        if info is not None:
+            if (not isinstance(info, dict) or type(info.get('id')) is not int or info['id'] <= 0
+                    or info.get('private') is not True or info.get('visibility', 'private') != 'private'
+                    or str(info.get('full_name')).casefold() != repo.casefold()
+                    or identity.get('created_repo_id', info['id']) != info['id']):
+                raise BridgeError(uncertain)
+            identity['created_repo_id'] = info['id']
+            if base is not None:
+                identity.update(base=base, sha=sha)
+        save(marker, identity)
+
+    try:
+        meta = repos.prepare(repo, create=True, checkpoint=checkpoint, **options)
+    except Exception as exc:
+        if not _exists(marker):
+            raise
+        if 'sha' in identity:
+            raise BridgeError('快照上传结果未确认，原命令重试只会核对原快照，不会重新建库或上传。') from exc
+        raise BridgeError(uncertain) from exc
+    return dict(meta, created_repo_id=identity.get('created_repo_id'))
 
 
 def reconcile(ticket, *, clear_absent=False):
@@ -564,13 +609,7 @@ def projects():
 # Dispatch.
 
 def _live_state(task):
-    """Fresh GitHub state, saved locally. Any failure means 'unknown', treated as active.
-
-    Reuse only a merge whose target and lineage passed a full status check.
-    A closed PR or Issue can be reopened, so it is always checked again.
-    """
-    if task.get('state') == 'merged' and task.get('verified') is True and not task.get('blocked_by'):
-        return 'merged'
+    """Fresh GitHub state, saved locally. Any failure means 'unknown', treated as active."""
     try:
         info = review.status(task)
     except Exception:  # noqa: BLE001 - network, auth or schema problems all mean unknown.
@@ -579,21 +618,44 @@ def _live_state(task):
     return 'changed' if info.get('blocked_by') else info.get('state')
 
 
+def _verified(task, state):
+    return task.get('state') == state and task.get('verified') is True and not task.get('blocked_by')
+
+
+def _first_active(batch):
+    """Recheck old closures together, retaining chain order and failing closed on read errors."""
+    if not batch:
+        return None
+    try:
+        states = review.recheck_closed([t for t in batch if _verified(t, 'closed')])
+    except Exception:  # Same failure policy as _live_state. Never retry each item on an outage.
+        return batch[0]['id'], dict(batch[0], state='unknown')
+    for task in batch:
+        state = states.get(task['id']) or _live_state(task)
+        if state not in review.TERMINAL:
+            return task['id'], dict(task, state=state or 'unknown')
+    return None
+
+
 def _chain(request_hash, login, fresh):
     """Deterministic ticket numbers: a retry after a timeout always lands on the same slot."""
     nonce = request_hash[:12]
     seen = set()
+    batch = []
     while nonce not in seen:
         seen.add(nonce)
         if _exists(DATA/(nonce+'.pending')) or not _exists(TASKS/(nonce+'.json')):
-            return nonce, None
+            return _first_active(batch) or (nonce, None)
         saved = get_task(nonce, login=login)
         if saved.get('request_hash') != request_hash:
             raise BridgeError('请求编号与原单内容不符或原单缺少校验记录，请先核对，勿重复派单。')
-        if not fresh:
-            state = _live_state(saved)
-            if state not in review.TERMINAL:
-                return nonce, dict(saved, state=state or 'unknown')
+        if not fresh and not _verified(saved, 'merged'):
+            batch.append(saved)
+            if len(batch) == 25 or not _verified(saved, 'closed'):
+                active = _first_active(batch)
+                if active:
+                    return active
+                batch.clear()
         nonce = fingerprint(request_hash, nonce)[:12]
     raise BridgeError('历史工单编号出现循环，请核对本机记录，未创建新工单。')
 
@@ -705,6 +767,11 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
                 # The first attempt already created the repository and imported the snapshot.
                 # Read the current default branch without reissuing a create or push.
                 meta = repos.prepare(repo)
+            elif create:
+                # The same name must not be retried under a different ticket.
+                creation = DATA / 'new' / (fingerprint(repo.casefold()) + '.pending')
+                meta = _prepare_new(creation, repo, cfg, nonce, request_hash, folder=folder or None,
+                                    include_changes=include_changes, expected_digest=digest)
             elif project is not None:
                 state = project_state(project, cfg['login'])
                 where = str(Path(folder).expanduser().resolve()) if folder else None
@@ -729,6 +796,8 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
                 meta = repos.prepare(repo, create=create, folder=folder or None,
                                      include_changes=include_changes, expected_digest=digest)
             check = private_repo(repo)
+            if create and not attempts and meta.get('created_repo_id') is not None:
+                _check_created_repo(repo, cfg['login'], check, {nonce: meta})
             if create and attempts:
                 _check_created_repo(repo, cfg['login'], check, attempts)
                 if any((meta['base'], meta['sha']) != (t['base'], t['sha']) for t in attempts.values()):
@@ -752,9 +821,16 @@ def send(*,repo: str, prompt: str, create=False, folder=None, include_changes=Fa
                            phase='posting', schema=SCHEMA, issue_hash=task['issue_hash'], task=task))
         try:
             existing = _find_issues(repo, cfg, nonce, earliest - ISSUE_LOOKBACK)
+            if create:
+                # Listing a busy repository may take several pages and leave the
+                # earlier identity check stale. Check once more before writing.
+                _check_created_repo(repo, cfg['login'], private_repo(repo), {nonce: task})
         except Exception as exc:
             pending.unlink(missing_ok=True)
             raise BridgeError(f'创建工单前无法核对 GitHub，未派单，可以稍后重试。{exc}') from exc
+        if create and not attempts:
+            # The per-Issue marker now carries the verified repo ID and SHA.
+            creation.unlink(missing_ok=True)
         if existing:
             raise BridgeError(f'GitHub 上已有编号 {nonce} 的工单，未重复创建。' + _pending_hint(nonce))
         try:

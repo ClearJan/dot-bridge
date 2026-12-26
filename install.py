@@ -26,12 +26,14 @@ PREVIOUS = [
 ]
 WITH_FIXED = PREVIOUS + [FIXED]
 REFERENCES = [Path('references', name + '.md') for name in ('setup', 'recovery', 'projects', 'review')]
-FILES = WITH_FIXED + REFERENCES
+WITH_REFERENCES = WITH_FIXED + REFERENCES
+FILES = WITH_REFERENCES + [Path('LICENSE')]
 EXECUTABLES = {Path('bin/dot-bridge'), FIXED}
 # Match each shipped manifest exactly, including the release before dot-fixed.
 LEGACY = PREVIOUS + [Path('web/index.html'), Path('dotbridge/server.py')]
 LEGACY_FULL = LEGACY + [Path('install.py'), Path('github-login.command'), Path('dotbridge/onboarding.py')]
-KNOWN_MANIFESTS = [set(map(str, paths)) for paths in (FILES, WITH_FIXED, PREVIOUS, LEGACY, LEGACY_FULL)]
+KNOWN_MANIFESTS = [set(map(str, paths)) for paths in
+                   (FILES, WITH_REFERENCES, WITH_FIXED, PREVIOUS, LEGACY, LEGACY_FULL)]
 
 
 @contextmanager

@@ -11,8 +11,10 @@
 需要 macOS 或 Linux、Python 3.9+、Git 和 [GitHub CLI](https://cli.github.com/)。缺少工具时按授权用受信任的包管理器补齐。已有本次请求的浅克隆时直接复用，不再下载。否则用正常 HTTPS 取得临时副本，输出绝对路径和提交号。检查本地 `INSTALL.md`、`install.py`、技能和运行代码。不要逐个请求 GitHub 上的文件，也不要改动用户项目。
 
 ```sh
-work="$(mktemp -d)" && git clone --depth 1 --branch main -- https://github.com/ClearJan/dot-bridge.git "$work/dot-bridge" && printf '%s\n' "$work/dot-bridge" && git -C "$work/dot-bridge" rev-parse HEAD
+work="$(mktemp -d)" && git clone --depth 1 --branch v1.0.0 -- https://github.com/ClearJan/dot-bridge.git "$work/dot-bridge" && printf '%s\n' "$work/dot-bridge" && git -C "$work/dot-bridge" rev-parse HEAD
 ```
+
+指定版本时核对临时副本的标签。安装后，`bin/dot-bridge --version` 可离线查看版本号。安装器随 Skill 分发 [MIT 许可证](LICENSE)，升级时保留个人配置和原有任务记录。
 
 ### 2. 准备登录并安装
 

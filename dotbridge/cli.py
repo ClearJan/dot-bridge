@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 
-from . import repos, review, tasks
+from . import __version__, repos, review, tasks
 from .common import BridgeError
 
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
@@ -101,7 +101,7 @@ def doctor():
     setup = dict(git=bool(git), gh=bool(gh), github_error=error, dot_configured=bound,
                  dot_status=status, fixed_repo=target, ready=bound, next_step=error or next_step,
                  install=installs, hints=hints)
-    return dict(login=login, repo=repo, git=git, gh=gh, python=sys.version.split()[0],
+    return dict(version=__version__, login=login, repo=repo, git=git, gh=gh, python=sys.version.split()[0],
                 dot_configured=bound, setup=setup)
 
 
@@ -177,6 +177,7 @@ def execute(args):
 
 def parser():
     p = argparse.ArgumentParser(prog='dot-bridge', description='Dot 聊天技能 · GitHub 私库派单与取回')
+    p.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
     sub = p.add_subparsers(dest='command', required=True)
     sub.add_parser('doctor', help='只读检查工具、GitHub 身份与本机绑定')
     setup = sub.add_parser('configure', help='绑定本人 Dot 对话，未传 --dot-url 时读取标准输入',

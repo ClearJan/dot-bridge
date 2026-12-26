@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import unicodedata
 from pathlib import Path
 
-from .common import BridgeError, api, gh, run, validate_repo
+from .common import BridgeError, api, check_portable_paths, gh, run, validate_repo
 
 
 # Request only this issue, its own refs and PRs for the assigned branch. Matching
@@ -111,6 +113,7 @@ def status(task: dict) -> dict:
     head = (project["head"] or {}).get("target") or {}
     issue = project["issue"]
     result = {"pr_url": None, "pr_number": None, "head_sha": head.get("oid"), "files": [],
+              "base_sha": base.get("oid"), "issue_state": issue["state"],
               "diff_base": None, "warnings": [], "blocked_by": None}
 
     def outcome(state, message):
@@ -194,7 +197,7 @@ def status(task: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Batched progress for `list --refresh`: one GraphQL request, no integrity checks.
+# Shared batch transport. Progress reports alone never authorize redispatch.
 
 _PROGRESS_FIELDS = """
     issue(number:$i{n}) {{ state comments(last:100) {{ nodes {{ body author {{ login }} }} }} }}
@@ -205,10 +208,19 @@ _PROGRESS_FIELDS = """
 """
 
 
-def progress_many(items: list[dict]) -> dict:
-    """Return {task_id: {state, pr_url, pr_number}} for many tasks in a single request."""
-    if not items:
-        return {}
+_CLOSED_FIELDS = """
+    issue(number:$i{n}) {{ number state }}
+    base:ref(qualifiedName:$r{n}) {{ target {{ oid }} }}
+    head:ref(qualifiedName:$h{n}) {{ target {{ oid }} }}
+    pullRequests(first:20, headRefName:$b{n}, orderBy:{{field:CREATED_AT,direction:DESC}}) {{
+      pageInfo {{ hasNextPage }}
+      nodes {{ number state baseRefName headRefName headRefOid headRepository {{ nameWithOwner }} }}
+    }}
+"""
+
+
+def _batch(items: list[dict], *, closed: bool) -> tuple[str, list]:
+    fields = _CLOSED_FIELDS if closed else _PROGRESS_FIELDS
     params, blocks, variables = [], [], {}
     for n, task in enumerate(items):
         owner, name = validate_repo(task["repo"]).split("/")
@@ -217,15 +229,18 @@ def progress_many(items: list[dict]) -> dict:
         params.append(f"$o{n}:String!, $n{n}:String!, $i{n}:Int!, $h{n}:String!, $b{n}:String!")
         variables.update({f"o{n}": owner, f"n{n}": name, f"i{n}": int(task["issue"]),
                           f"h{n}": f"refs/heads/{task['branch']}", f"b{n}": task["branch"]})
+        if closed:
+            params.append(f"$r{n}:String!")
+            variables[f"r{n}"] = f"refs/heads/{task['base']}"
         blocks.append(f"  t{n}:repository(owner:$o{n}, name:$n{n}) {{ nameWithOwner isPrivate"
-                      + _PROGRESS_FIELDS.format(n=n) + "  }")
+                      + fields.format(n=n) + "  }")
     query = "query(" + ", ".join(params) + ") {\n  viewer { login }\n" + "\n".join(blocks) + "\n}"
     response = api("graphql", "POST", {"query": query, "variables": variables})
     if not response or response.get("errors"):
         raise BridgeError("GitHub 未返回完整任务信息，请检查网络和仓库权限。")
     data = response.get("data") or {}
     viewer = (data.get("viewer") or {}).get("login", "")
-    found = {}
+    projects = []
     for n, task in enumerate(items):
         repo = task["repo"]
         if task.get("login") and viewer.casefold() != task["login"].casefold():
@@ -233,6 +248,73 @@ def progress_many(items: list[dict]) -> dict:
         project = data.get(f"t{n}") or {}
         if (project.get("isPrivate") is not True
                 or project.get("nameWithOwner", "").lower() != repo.lower() or not project.get("issue")):
+            project = None
+        projects.append(project)
+    return viewer, projects
+
+
+def _closed_state(task: dict, project: dict | None, ancestry: dict) -> str | None:
+    """Reuse an unchanged proof, stop on an incomplete read, recheck changed refs in full."""
+    if not project:
+        return "unknown"
+    issue = project["issue"]
+    pulls = project["pullRequests"]
+    if (issue["number"] != task["issue"] or issue["state"] not in ("OPEN", "CLOSED")
+            or pulls["pageInfo"]["hasNextPage"] is not False):
+        return "unknown"
+    prs = [pr for pr in pulls["nodes"] if pr["headRefName"] == task["branch"]
+           and (pr.get("headRepository") or {}).get("nameWithOwner", "").lower() == task["repo"].lower()]
+    if prs:
+        pr = prs[0]
+        # An old PR can be reopened after a newer PR for the same branch was closed.
+        if any(p["state"] == "OPEN" for p in prs[1:]):
+            return "unknown"
+        if pr["state"] == "CLOSED" and task.get("issue_state") == "CLOSED" and issue["state"] == "OPEN":
+            return "unknown"
+        # A finished PR is pinned to its head commit, not to either live ref.
+        if (pr["state"] == "CLOSED" and pr["number"] == task.get("pr_number")
+                and pr["baseRefName"] == task["base"] and _SHA.fullmatch(pr["headRefOid"])
+                and pr["headRefOid"] == task.get("head_sha")):
+            return "closed"
+    elif issue["state"] == "CLOSED" and task.get("pr_number") is None:
+        # Issue-only closures still require the original branch ancestry checks.
+        base = project["base"]["target"]["oid"] if project["base"] else None
+        head = project["head"]["target"]["oid"] if project["head"] else None
+        if not base or head != task.get("head_sha"):
+            return None
+        # The saved base already contains the ticket's start. Share an immutable
+        # comparison across tickets if that base has moved since the last check.
+        previous = task.get("base_sha") or task["sha"]
+        if base == previous:
+            return "closed"
+        key = (task["repo"], previous, base)
+        if key not in ancestry:
+            comparison = _compare(*key)
+            ancestry[key] = (comparison.get("status") == "ahead"
+                             and (comparison.get("merge_base_commit") or {}).get("sha") == previous)
+        if ancestry[key]:
+            return "closed"
+    return None
+
+
+def recheck_closed(items: list[dict]) -> dict:
+    """Batch just the live evidence needed for previously verified closed tickets."""
+    if not items:
+        return {}
+    _, projects = _batch(items, closed=True)
+    ancestry = {}
+    return {task["id"]: _closed_state(task, project, ancestry) for task, project in zip(items, projects)}
+
+
+def progress_many(items: list[dict]) -> dict:
+    """Return {task_id: {state, pr_url, pr_number}} for many tasks in a single request."""
+    if not items:
+        return {}
+    viewer, projects = _batch(items, closed=False)
+    found = {}
+    for task, project in zip(items, projects):
+        repo = task["repo"]
+        if not project:
             found[task["id"]] = dict(state="unknown", pr_url=None, pr_number=None)
             continue
         prs = [p for p in project["pullRequests"]["nodes"]
@@ -280,6 +362,46 @@ def _git(path: Path, *args: str) -> str:
                env={"GIT_ATTR_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "https"}, input="")
 
 
+def _checkout_tree(path: Path, sha: str) -> dict[str, bool]:
+    """Check all names before Git materializes any PR files, including parent directories."""
+    entries = {}
+    for row in _git(path, "ls-tree", "-rtz", sha).split("\0"):
+        if not row:
+            continue
+        meta, name = row.split("\t", 1)
+        if "\ufffd" in name or "\n" in name or name in entries:
+            raise BridgeError("无法无损核对 PR 路径，已停止创建审核副本。")
+        # Gitlinks become empty directories. With core.symlinks=false, links are plain files.
+        entries[name] = meta.startswith(("040000 ", "160000 "))
+    check_portable_paths(entries)
+    return {unicodedata.normalize("NFD", name): is_dir for name, is_dir in entries.items()}
+
+
+def _verify_checkout(path: Path, sha: str, expected: dict[str, bool]):
+    """Git can report success when two names end up sharing one on-disk entry."""
+    problem = "审核副本的文件或目录与 PR 不符，无法完整取回，请在 GitHub 上核对。"
+    pending = [path]
+    while pending:
+        folder = pending.pop()
+        with os.scandir(folder) as items:
+            for item in items:
+                if folder == path and item.name == ".git":
+                    continue
+                child = folder / item.name
+                key = unicodedata.normalize("NFD", str(child.relative_to(path)))
+                is_dir = item.is_dir(follow_symlinks=False)
+                if expected.pop(key, None) != is_dir:
+                    raise BridgeError(problem)
+                if is_dir:
+                    pending.append(child)
+                elif not item.is_file(follow_symlinks=False):
+                    raise BridgeError(problem)
+    if (expected or _git(path, "rev-parse", "HEAD") != sha
+            or _git(path, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all",
+                    "--name-only", "-z", sha, "--")):
+        raise BridgeError(problem)
+
+
 def checkout(task: dict, destination: str) -> dict:
     """Fetch the verified PR into a new, detached repository with no push remote."""
     result = _delivery(task)
@@ -299,7 +421,9 @@ def checkout(task: dict, destination: str) -> dict:
              f"https://github.com/{task['repo']}.git", f"refs/pull/{result['pr_number']}/head")
         if _git(path, "rev-parse", "FETCH_HEAD") != result["head_sha"]:
             raise BridgeError("拉取时 PR 已更新，请重新查看差异后再试。")
+        expected = _checkout_tree(path, result["head_sha"])
         _git(path, "checkout", "--quiet", "--no-recurse-submodules", "--detach", result["head_sha"])
+        _verify_checkout(path, result["head_sha"], expected)
     except BaseException:
         shutil.rmtree(path, ignore_errors=True)
         raise

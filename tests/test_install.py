@@ -10,6 +10,7 @@ import tempfile
 from unittest import TestCase
 
 import install
+from dotbridge import __version__
 
 
 PREVIOUS = {
@@ -19,7 +20,8 @@ PREVIOUS = {
 }
 WITH_FIXED = PREVIOUS | {'bin/dot-fixed'}
 REFERENCES = {f'references/{name}.md' for name in ('setup', 'recovery', 'projects', 'review')}
-RUNTIME = WITH_FIXED | REFERENCES
+WITH_REFERENCES = WITH_FIXED | REFERENCES
+RUNTIME = WITH_REFERENCES | {'LICENSE'}
 FIRST = PREVIOUS | {'web/index.html', 'dotbridge/server.py'}
 SECOND = FIRST | {'install.py', 'github-login.command', 'dotbridge/onboarding.py'}
 
@@ -123,6 +125,27 @@ class SkillInstall(TestCase):
         with self.assertRaises(SystemExit):
             install.install(self.home, 'antigravity')
         self.assertEqual(stray.read_text(), 'my notes')
+
+    def test_previous_clients_upgrade_together_and_report_release_offline(self):
+        for root in (self.codex, self.antigravity):
+            self.previous_release(root, WITH_REFERENCES)
+        self.assertEqual(install.status(self.home), dict.fromkeys(install.TARGETS, 'outdated'))
+        install.install(self.home)
+        for root in (self.codex, self.antigravity):
+            self.assert_runtime(root)
+            self.assertEqual((root / 'LICENSE').read_bytes(), (install.ROOT / 'LICENSE').read_bytes())
+            result = subprocess.run([root / 'bin/dot-bridge', '--version'], cwd=self.home,
+                                    env=dict(os.environ, HOME=str(self.home)), text=True,
+                                    capture_output=True, check=True)
+            self.assertEqual(result.stdout.strip(), f'dot-bridge {__version__}')
+            self.assertEqual(result.stderr, '')
+
+    def test_upgrade_preserves_untracked_license(self):
+        self.previous_release(self.codex, WITH_REFERENCES)
+        local = self.codex / 'LICENSE'
+        local.write_text('personal')
+        self.assert_conflict()
+        self.assertEqual(local.read_text(), 'personal')
 
     def test_nine_file_release_adds_fixed_and_repairs_its_execute_bit(self):
         self.previous_release(self.codex, PREVIOUS)

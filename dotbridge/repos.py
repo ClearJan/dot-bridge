@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import time
 from urllib.parse import quote
 
-from .common import BridgeError, api, private_repo, run, validate_repo
+from .common import BridgeError, api, check_portable_paths, private_repo, run, validate_repo
 
 
 _CACHE = (".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
@@ -99,14 +99,18 @@ def _scan(root: Path, staging: Path, *, copy: bool) -> dict:
     files, skipped = [], []
     digest = hashlib.sha256()
     total = 0
+    candidates = []
     for name in sorted(set(paths.split("\0")) - {""}):
-        src = root / name
         if (name.endswith("/") or name.startswith("/") or ".." in Path(name).parts
                 or any(ord(c) < 32 or c == "\\" for c in name)
                 or any(part in _CACHE or part.lower() in _NO_IMPORT for part in Path(name).parts)
                 or _PRIVATE.search(name)):
             skipped.append(name)
             continue
+        candidates.append(name)
+    check_portable_paths(candidates)
+    for name in candidates:
+        src = root / name
         if not src.is_file() or src.is_symlink() or src.resolve() != src:
             skipped.append(name)
             continue
@@ -167,7 +171,7 @@ def _head(repo: str, branch: str, *, fresh: bool = False) -> str:
     return sha
 
 
-def _publish(staging: Path, repo: str, branch: str, new: bool) -> tuple[str, str]:
+def _publish(staging: Path, repo: str, branch: str, new: bool, *, checkpoint=None) -> tuple[str, str]:
     """Overlay source files on a fetched base. A missing file never means delete."""
     url = f"https://github.com/{repo}.git"
 
@@ -191,7 +195,9 @@ def _publish(staging: Path, repo: str, branch: str, new: bool) -> tuple[str, str
     sha = git("-c", "user.name=Dot Bridge", "-c", "user.email=dot-bridge@example.invalid",
               "commit-tree", tree, *parent, "-m", "Import Dot Bridge snapshot")
     # A large import can outlive the initial visibility check.
-    private_repo(repo)
+    info = private_repo(repo)
+    if checkpoint:
+        checkpoint(info, base, sha)
     git("-c", "http.followRedirects=false", "push", "--no-follow-tags",
         url, f"{sha}:refs/heads/{base}", timeout=300)
     if _head(repo, base, fresh=True) != sha:
@@ -257,6 +263,7 @@ def _write_overlay(git, tip: str | None, remote: dict, additions: dict) -> str:
             parent = parent.rpartition("/")[0]
         expected[path] = entry
         rows.append(f"{entry} 0\t{path}")
+    check_portable_paths(expected)
     if tip:
         git("read-tree", tip)
         if rows:
@@ -407,7 +414,8 @@ def prepare_project(repo: str, slug: str, *, login: str, folder: str | None = No
 
 
 def prepare(repo: str, *, create: bool = False, folder: str | None = None,
-            include_changes: bool = False, expected_digest: str | None = None) -> dict:
+            include_changes: bool = False, expected_digest: str | None = None,
+            checkpoint=None) -> dict:
     """Pick a remote base or publish an isolated snapshot without touching the source."""
     repo = validate_repo(repo)
     owner, name = repo.split("/")
@@ -434,12 +442,20 @@ def prepare(repo: str, *, create: bool = False, folder: str | None = None,
                 raise BridgeError("预览后项目文件已变化，请重新预览再同步。尚未建库或上传文件。")
             count = snapshot["count"]
         if create:
-            api("user/repos", method="POST",
-                data={"name": name, "private": True, "auto_init": not count})
+            if checkpoint:
+                checkpoint()
+            created = api("user/repos", method="POST",
+                          data={"name": name, "private": True, "auto_init": not count})
+            if checkpoint:
+                if not isinstance(created, dict):
+                    raise BridgeError("GitHub 未返回可核对的新仓库记录。")
+                checkpoint(created)
             info = private_repo(repo)
         default = info.get("default_branch") or "main"
         if count:
-            base, sha = _publish(staging, repo, default, create)
+            base, sha = _publish(staging, repo, default, create, checkpoint=checkpoint)
         else:
             base, sha = default, _head(repo, default, fresh=create)
+            if checkpoint:
+                checkpoint(info, base, sha)
         return {"repo": repo, "base": base, "sha": sha, "default_branch": default, "created": create}

@@ -5,11 +5,28 @@ import json
 import os
 import re
 import subprocess
+import unicodedata
 from pathlib import Path
 
 
 class BridgeError(RuntimeError):
     pass
+
+
+def check_portable_paths(paths):
+    """Reject names that would occupy the same file or directory on another client."""
+    seen = {}
+    for path in paths:
+        while path:
+            key = unicodedata.normalize('NFD', unicodedata.normalize('NFD', path).casefold())
+            other = seen.get(key)
+            if other is not None:
+                if other != path:
+                    raise BridgeError(f'路径冲突：{other!r} 与 {path!r} 仅大小写或 Unicode 写法不同。'
+                                      '请先改名，确保文件和目录在不同电脑上也能区分。')
+                break  # We already checked this path and its parents.
+            seen[key] = path
+            path = path.rpartition('/')[0]
 
 
 _NETWORK = re.compile(r"(?i)could not resolve host|failed to connect|couldn't connect|connection timed out|"

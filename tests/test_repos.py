@@ -399,6 +399,32 @@ class Snapshots(unittest.TestCase):
         (self.source / 'src/lib/main.py').write_text('local')
         self.assert_structural_conflict(base, remote)
 
+    def test_case_collisions_are_blocked_before_push(self):
+        (self.source / 'base').write_text('base')
+        base = self.sync()['project_files']
+        cases = [('Readme.md', 'README.md'), ('App', 'app/main.py'),
+                 ('Lib/a.py', 'lib/b.py'), ('Assets/icon', 'assets')]
+        for remote_path, local_path in cases:
+            with self.subTest(remote=remote_path, local=local_path):
+                # Use a separate server-side path for each case. The two aliases
+                # are never created together on the host filesystem.
+                remote = self.remote_edit('projects/web', remote_path, 'remote')
+                local = self.source / local_path
+                local.parent.mkdir(parents=True, exist_ok=True)
+                local.write_text('local')
+                try:
+                    self.assert_structural_conflict(base, remote)
+                finally:
+                    local.unlink()
+
+    def test_unicode_equivalent_names_conflict_even_if_their_children_differ(self):
+        # Build Git paths directly. macOS may normalize the two spellings on disk.
+        for target in (['café', 'cafe\u0301'], ['café/a.txt', 'cafe\u0301/b.txt'],
+                       ['Docs/Über.txt', 'docs/U\u0308BER.txt']):
+            with self.subTest(paths=target), self.assertRaisesRegex(BridgeError, '路径冲突'):
+                repos.check_portable_paths(target)
+        repos.check_portable_paths(['café', 'café/中文 字.txt', 'café/README', 'other/Readme'])
+
     def assert_structural_conflict(self, base, remote):
         pushes = len(self.pushed)
         for options in ({}, dict(overwrite_remote=True, conflict_token='a' * 64)):

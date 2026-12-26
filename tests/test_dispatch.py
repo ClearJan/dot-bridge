@@ -1,4 +1,5 @@
 """Offline tests of single-shot dispatch, replay and CLI handoff."""
+from contextlib import redirect_stderr
 import io
 import json
 from pathlib import Path
@@ -547,8 +548,11 @@ class Polish(Fixture):
         self.assertEqual(self.invoke('reconcile', first['id'])['action'], 'nothing_pending')
         fresh = self.invoke('dispatch', '--repo', 'User/private', '--prompt', 'Same text', '--fresh')
         self.assertNotEqual(fresh['id'], first['id'])
-        with self.assertRaises(SystemExit):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
             cli.parser().parse_args(['send', '--repo', 'User/private', '--fresh'])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn('--fresh', stderr.getvalue())
         folder = self.root / 'site'
         folder.mkdir()
         meta = dict(repo='User/private', base='projects/site', sha='d' * 40, default_branch='main',
